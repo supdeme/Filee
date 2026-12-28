@@ -29,41 +29,15 @@ public static class Annotator
             return;
 
         // The marks are sRGB. A greyscale picture can't show them, so it becomes a colour one (through its own profile
-        // when it has one).
-        var profile = image.GetColorProfile();
+        // when it has one). Each layer is then brought into the picture's own colours.
+        SrgbLayers.MakeColour(image);
         var space = image.ColorSpace;
-        if (space is ColorSpace.Gray or ColorSpace.LinearGray)
-        {
-            if (profile?.ColorSpace is ColorSpace.Gray or ColorSpace.LinearGray)
-            {
-                image.TransformColorSpace(profile, ColorProfiles.SRGB);
-                profile = null;
-            }
-            image.ColorSpace = ColorSpace.sRGB;
-            image.ColorType = image.HasAlpha ? ColorType.TrueColorAlpha : ColorType.TrueColor;
-            space = ColorSpace.sRGB;
-            // An RGB profile stays, as the picture is now read through it.
-            if (profile is not null && profile.ColorSpace == ColorSpace.sRGB && image.GetColorProfile() is null)
-                image.SetProfile(profile);
-        }
-        // Each layer is converted to the picture's own colours: through its profile when it has one of its kind that
-        // isn't sRGB (a phone's Display P3, a print CMYK), else by formula (CMYK without one). Copied channel by
-        // channel, red came out teal on CMYK, and too vivid where a viewer applies a wide-gamut profile.
-        var through = profile is not null && profile.ColorSpace == space
-                      && profile.Description?.Contains("sRGB", StringComparison.OrdinalIgnoreCase) != true ? profile : null;
+        var through = SrgbLayers.Through(image);
         var bandHeight = Math.Max(1, BandPixels / area.Width);
         for (var top = area.Top; top < area.Bottom; top += bandHeight)
         {
             using var band = Paint(marks, width, height, new SKRectI(area.Left, top, area.Right, Math.Min(area.Bottom, top + bandHeight)));
-            if (through is not null)
-            {
-                band.RenderingIntent = RenderingIntent.Relative;
-                band.TransformColorSpace(ColorProfiles.SRGB, through);
-            }
-            else if (space != ColorSpace.sRGB)
-            {
-                band.ColorSpace = space;
-            }
+            SrgbLayers.ToPictureColours(band, space, through);
             image.Composite(band, area.Left, top, CompositeOperator.Over);
         }
         // The small previews a file carries (EXIF's thumbnail) still show the picture without its marks.
@@ -102,8 +76,15 @@ public static class Annotator
             canvas.Translate(-band.Left, -band.Top);
             AnnotationPainter.Paint(canvas, marks, width, height);
         }
-        // Skia draws premultiplied; ImageMagick reads straight alpha.
-        var info = new SKImageInfo(band.Width, band.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        return ToMagick(bitmap);
+    }
+
+    /// <summary>
+    /// A Skia bitmap as a Magick image, its alpha straight (Skia draws premultiplied; ImageMagick reads straight).
+    /// </summary>
+    internal static MagickImage ToMagick(SKBitmap bitmap)
+    {
+        var info = new SKImageInfo(bitmap.Width, bitmap.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
         var pixels = new byte[info.BytesSize];
         var pinned = System.Runtime.InteropServices.GCHandle.Alloc(pixels, System.Runtime.InteropServices.GCHandleType.Pinned);
         try
@@ -115,7 +96,7 @@ public static class Annotator
             pinned.Free();
         }
         var layer = new MagickImage();
-        layer.ReadPixels(pixels, new PixelReadSettings((uint)band.Width, (uint)band.Height, StorageType.Char, PixelMapping.RGBA));
+        layer.ReadPixels(pixels, new PixelReadSettings((uint)bitmap.Width, (uint)bitmap.Height, StorageType.Char, PixelMapping.RGBA));
         return layer;
     }
 }

@@ -261,36 +261,242 @@ public static partial class ExifTool
     /// </summary>
     public static async Task<IReadOnlyList<MetadataField>> ReadAsync(string exifTool, string path, CancellationToken cancellationToken = default)
     {
-        // Absolute, so the path can never start with "-" and be read as an option. No separator: a list comes as a
-        // JSON array, its entries whole.
-        path = Path.GetFullPath(path);
-        var work = Directory.CreateTempSubdirectory("filee-exiftool-").FullName;
+        // No separator: a list comes as a JSON array, its entries whole.
+        var (result, output) = await RunAsync(exifTool, ["-j", "-G0:1", "-a", "-s"], [], path, "filee-exiftool-", "fields", cancellationToken);
+        // Off the caller's thread, which can be the UI's: this can be megabytes of text.
+        var fields = await Task.Run(() =>
+        {
+            var json = Encoding.UTF8.GetString(output.AsSpan());
+            if (string.IsNullOrWhiteSpace(json))
+                throw new IOException(ErrorOf(result) ?? "ExifTool could not read the file.");
+            try
+            {
+                return Parse(json);
+            }
+            catch (JsonException ex)
+            {
+                throw new IOException("ExifTool stopped part way through the file's fields.", ex);
+            }
+        }, CancellationToken.None);
+        // A file it can't read still gets its JSON, the file's own facts and this.
+        return fields.FirstOrDefault(f => f is { Family: "ExifTool", Tag: "Error" }) is { } error ? throw new IOException(error.Value) : fields;
+    }
+
+    /// <summary>
+    /// How many files one run of <see cref="ReadFieldsAsync"/> reads: few enough that a run stays well inside its time
+    /// limit and a command line's length (macOS takes 1 MB; 100 paths of 1,000 characters are 100 KB), many enough that
+    /// ExifTool's start (about 0.2 s) is paid once per hundred.
+    /// </summary>
+    internal const int FilesPerRead = 100;
+
+    /// <summary>
+    /// The fields <paramref name="keys"/> ("ExifIFD:DateTimeOriginal") of every file of <paramref name="paths"/>,
+    /// read <see cref="FilesPerRead"/> files to a run: for each path as given, its fields ("Group:Tag" → value as
+    /// ExifTool prints it, only those it has), or why it couldn't be read. <paramref name="progress"/> gets how many
+    /// files are done after each run. A run of several files that fails (its time limit, its output, what it printed)
+    /// is read again a file to a run, so only the file that fails it gives its error, and the others are still read.
+    /// Throws <see cref="OperationCanceledException"/> when cancelled.
+    /// </summary>
+    public static async Task<IReadOnlyDictionary<string, (IReadOnlyDictionary<string, string>? Fields, string? Error)>> ReadFieldsAsync(string exifTool,
+        IReadOnlyList<string> paths, IReadOnlyList<string> keys, IProgress<int>? progress = null, CancellationToken cancellationToken = default)
+    {
+        // Only the fields asked for, and the error of a file ExifTool can't read (which it gives only when asked).
+        string[] lines = ["-j", "-G1", "-s", .. keys.Select(key => $"-{CheckedKey(key)}"), "-ExifTool:Error"];
+        var read = new Dictionary<string, (IReadOnlyDictionary<string, string>?, string?)>();
+        foreach (var run in paths.Distinct().Chunk(FilesPerRead))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await ReadRunAsync(run);
+                progress?.Report(read.Count);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+            {
+                if (run.Length == 1)
+                {
+                    read[run[0]] = (null, ex.Message);
+                    progress?.Report(read.Count);
+                }
+                else
+                {
+                    foreach (var path in run)
+                    {
+                        try
+                        {
+                            await ReadRunAsync([path]);
+                        }
+                        catch (Exception one) when (one is not OutOfMemoryException && !cancellationToken.IsCancellationRequested)
+                        {
+                            read[path] = (null, one.Message);
+                        }
+                        // Up to a time limit each: the count moves on while they are read.
+                        progress?.Report(read.Count);
+                    }
+                }
+            }
+        }
+        return read;
+
+        async Task ReadRunAsync(string[] run)
+        {
+            var (result, output) = await RunAsync(exifTool, [], lines, run, "filee-exiftool-", "fields", cancellationToken);
+            var found = await Task.Run(() => ParseFiles(Encoding.UTF8.GetString(output.AsSpan())), CancellationToken.None);
+            var errorLines = result.StandardError.Split('\n').Select(l => l.Trim()).ToList();
+            foreach (var path in run)
+            {
+                var name = SourceName(Path.GetFullPath(path));
+                read[path] = found.TryGetValue(name, out var fields)
+                    ? fields.Remove("ExifTool:Error", out var error) ? (null, error) : (fields, null)
+                    // Not in its output at all: not found, or not a file it opens; its own error names it.
+                    : (null, errorLines.FirstOrDefault(l => SourceName(l).EndsWith(name, StringComparison.Ordinal)) ?? "ExifTool could not read the file.");
+            }
+        }
+    }
+
+    /// <summary>A path as ExifTool names it in "SourceFile" (on Windows with forward slashes).</summary>
+    private static string SourceName(string path) => OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
+
+    /// <summary>The fields of each file in ExifTool's JSON output (<c>-j -G1</c>), by its "SourceFile".</summary>
+    private static Dictionary<string, Dictionary<string, string>> ParseFiles(string json)
+    {
+        var files = new Dictionary<string, Dictionary<string, string>>(Filee.Core.Platform.FileSystemPaths.Comparer);
+        if (string.IsNullOrWhiteSpace(json))
+            return files;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            foreach (var file in document.RootElement.EnumerateArray())
+            {
+                var fields = new Dictionary<string, string>();
+                string? source = null;
+                foreach (var property in file.EnumerateObject())
+                {
+                    var value = property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() ?? "" : property.Value.GetRawText();
+                    if (property.Name == "SourceFile")
+                        source = value;
+                    else
+                        fields[property.Name] = value;
+                }
+                if (source is not null)
+                    files[SourceName(source)] = fields;
+            }
+            return files;
+        }
+        catch (JsonException ex)
+        {
+            throw new IOException("ExifTool stopped part way through the files' fields.", ex);
+        }
+    }
+
+    /// <summary>
+    /// The EXIF of <paramref name="path"/> as an EXIF block (a TIFF header and its directories) for a converted
+    /// picture: without the maker notes, the thumbnail (IFD1) and the previews, and with Orientation 1, as the picture
+    /// is turned upright. Null when the file has no EXIF. A block too long for a JPEG's EXIF segment (64 KB) is left
+    /// out of a JPEG by ImageMagick, and kept in a PNG or WebP, as a PNG's own EXIF is. Throws
+    /// <see cref="MetadataTooLargeException"/> when ExifTool prints or needs far more than a file's EXIF takes,
+    /// <see cref="IOException"/> when it can't copy it, <see cref="TimeoutException"/> after the time limit.
+    /// </summary>
+    public static async Task<byte[]?> ExifBlockAsync(string exifTool, string path, CancellationToken cancellationToken = default)
+    {
+        // "@" copies from the file being read, so its name stays an argument of its own ("%" in a name to copy from
+        // would be expanded). "-n" copies the values, not their print (1/1.3 s would become 0.8 s). A Samsung SRW's
+        // thumbnail sits outside IFD1, and ExifTool would move it into IFD1. A Panasonic RW2's CFAPattern in IFD0 is a
+        // number, which would be a broken EXIF CFAPattern. The decoded picture is sRGB, with no density and no gamma of
+        // its own: the RAW's colour space, gamma and resolution would be wrong for it (ImageMagick would write the
+        // resolution as 0), and older ExifTool versions add a resolution unless it is deleted (and a Panasonic's gamma
+        // is in IFD0, so it's deleted where it is copied to). "-if" copies nothing from a file with no EXIF (a Canon
+        // CRW keeps its camera fields in its own format), which would otherwise get a block holding only the fields
+        // ExifTool writes itself. "-o -.exif" writes a new EXIF file to the output, never beside the source.
+        string[] lines =
+        [
+            "-n", "-if", "$EXIF:all",
+            "-tagsFromFile", "@", "-EXIF:all", "--MakerNotes", "--IFD1:all", "--ThumbnailImage",
+            "--IFD0:CFAPattern", "-ExifIFD:Gamma=", "-IFD0:XResolution=", "-IFD0:YResolution=", "-IFD0:ResolutionUnit=",
+            "-IFD0:Orientation=1", "-ExifIFD:ColorSpace=1", "-o", "-.exif",
+        ];
+        var (result, output) = await RunAsync(exifTool, [], lines, path, ExifBlockWorkPrefix, "EXIF", cancellationToken);
+        var block = output.ToArray();
+        // ExifTool says 2 when "-if" left the file out: it has no EXIF, or ExifTool can't read it at all, which only
+        // its own error field tells apart.
+        if (result.ExitCode == 2)
+        {
+            var (_, error) = await RunAsync(exifTool, [], ["-s3", "-ExifTool:Error"], path, ExifBlockWorkPrefix, "EXIF",
+                cancellationToken);
+            return error.Count == 0 ? null : throw new IOException(Encoding.UTF8.GetString(error.AsSpan()).Trim());
+        }
+        if (result.ExitCode != 0 || block.Length == 0)
+            throw new IOException(ErrorOf(result) ?? "ExifTool could not copy the file's EXIF.");
+        return block is [(byte)'I', (byte)'I', 42, 0, ..] or [(byte)'M', (byte)'M', 0, 42, ..]
+            ? block
+            : throw new IOException("ExifTool's output isn't an EXIF block.");
+    }
+
+    /// <summary>
+    /// Whether the camera's JPEG in <paramref name="path"/> holds Adobe RGB. A DNG says what its preview holds
+    /// (PreviewColorSpace), which decides when it's there. Otherwise: a colour space ExifTool prints as "Adobe RGB"
+    /// (Canon's, Nikon's, Pentax's maker notes, an EXIF colour space of 2), or the EXIF's "Uncalibrated" with the Adobe
+    /// RGB interoperability index R03 (Sony), unless the EXIF says sRGB: a Samsung NX300's maker notes say Adobe RGB
+    /// beside it, and its JPEG measured sRGB (an NX300 SRW from raw.pixls.us). "Uncalibrated" alone isn't taken for it:
+    /// a Canon EOS 6D set to Adobe RGB pairs it with the sRGB index R98, and says Adobe RGB only in its maker notes.
+    /// Throws when ExifTool can't run or prints something other than its JSON.
+    /// </summary>
+    public static async Task<bool> IsAdobeRgbAsync(string exifTool, string path, CancellationToken cancellationToken = default)
+    {
+        var (_, output) = await RunAsync(exifTool, ["-j", "-G1", "-a", "-ColorSpace", "-InteropIndex", "-PreviewColorSpace"],
+            [], path, "filee-exiftool-", "colour space", cancellationToken).ConfigureAwait(false);
+        if (output.Count == 0)
+            return false;
+        using var document = JsonDocument.Parse(output.AsMemory());
+        if (document.RootElement.ValueKind != JsonValueKind.Array || document.RootElement.GetArrayLength() == 0)
+            return false;
+        var fields = document.RootElement[0].EnumerateObject()
+            .Where(p => p.Value.ValueKind == JsonValueKind.String)
+            .Select(p => (Name: p.Name, Value: p.Value.GetString()!)).ToList();
+        if (fields.FirstOrDefault(f => f.Name.EndsWith(":PreviewColorSpace", StringComparison.Ordinal) && f.Value != "Unknown")
+            is { Name: not null } preview)
+            return preview.Value == "Adobe RGB";
+        if (fields.Contains(("ExifIFD:ColorSpace", "sRGB")))
+            return false;
+        return fields.Any(f => f.Name.EndsWith(":ColorSpace", StringComparison.Ordinal) && f.Value == "Adobe RGB")
+            || (fields.Contains(("ExifIFD:ColorSpace", "Uncalibrated"))
+                && fields.Any(f => f.Name.EndsWith(":InteropIndex", StringComparison.Ordinal) && f.Value.StartsWith("R03", StringComparison.Ordinal)));
+    }
+
+    /// <summary>
+    /// The start of the name of <see cref="ExifBlockAsync"/>'s work folder in the temporary folder: with the process's
+    /// id, so a folder left behind says whose it is.
+    /// </summary>
+    internal static readonly string ExifBlockWorkPrefix = $"filee-rawexif-{Environment.ProcessId}-";
+
+    /// <summary>
+    /// Runs ExifTool on <paramref name="path"/> with a work folder of its own, within the time, output and memory
+    /// limits of a read; what it printed. <paramref name="what"/> names what it prints, for the errors.
+    /// </summary>
+    private static Task<(ProcessResult Result, ArraySegment<byte> Output)> RunAsync(string exifTool, string[] options, string[] lines, string path,
+        string workPrefix, string what, CancellationToken cancellationToken) =>
+        RunAsync(exifTool, options, lines, [path], workPrefix, what, cancellationToken);
+
+    /// <summary>
+    /// <see cref="RunAsync(string, string[], string[], string, string, string, CancellationToken)"/> on every file of
+    /// <paramref name="paths"/> in one run.
+    /// </summary>
+    private static async Task<(ProcessResult Result, ArraySegment<byte> Output)> RunAsync(string exifTool, string[] options, string[] lines,
+        IReadOnlyList<string> paths, string workPrefix, string what, CancellationToken cancellationToken)
+    {
+        // Absolute, so a path can never start with "-" and be read as an option.
+        paths = [.. paths.Select(Path.GetFullPath)];
+        var work = Directory.CreateTempSubdirectory(workPrefix).FullName;
         try
         {
             using var output = new MemoryStream();
-            var result = await ProcessRunner.RunWithOutputAsync(exifTool, await CommandAsync(work, ["-j", "-G0:1", "-a", "-s"], [], path, cancellationToken),
-                (from, token) => ArchiveFiles.CopyLimited(from, output, ReadOutputLimit, token, tooLarge: () => new MetadataTooLargeException("ExifTool printed more than a file's fields.")),
+            var result = await ProcessRunner.RunWithOutputAsync(exifTool, await CommandAsync(work, options, lines, paths, cancellationToken),
+                (from, token) => ArchiveFiles.CopyLimited(from, output, ReadOutputLimit, token, tooLarge: () => new MetadataTooLargeException($"ExifTool printed more than a file's {what}.")),
                 ReadLimit, cancellationToken, work, ReadMemoryLimit);
             // What it printed stops where it was stopped, or is only that it ran out.
             if (result.StoppedForMemory)
-                throw new MetadataTooLargeException("ExifTool needed more memory than a file's fields take.");
-            // Off the caller's thread, which can be the UI's: this can be megabytes of text.
-            var fields = await Task.Run(() =>
-            {
-                var json = Encoding.UTF8.GetString(output.GetBuffer(), 0, (int)output.Length);
-                if (string.IsNullOrWhiteSpace(json))
-                    throw new IOException(ErrorOf(result) ?? "ExifTool could not read the file.");
-                try
-                {
-                    return Parse(json);
-                }
-                catch (JsonException ex)
-                {
-                    throw new IOException("ExifTool stopped part way through the file's fields.", ex);
-                }
-            }, CancellationToken.None);
-            // A file it can't read still gets its JSON, the file's own facts and this.
-            return fields.FirstOrDefault(f => f is { Family: "ExifTool", Tag: "Error" }) is { } error ? throw new IOException(error.Value) : fields;
+                throw new MetadataTooLargeException($"ExifTool needed more memory than a file's {what} need.");
+            return (result, new ArraySegment<byte>(output.GetBuffer(), 0, (int)output.Length));
         }
         finally
         {
@@ -421,6 +627,10 @@ public static partial class ExifTool
                 ? await ReadAsync(exifTool, source, cancellationToken) : [];
             var written = "copy" + Path.GetExtension(source);
             await CopyAsync(source, Path.Combine(work, written), cancellationToken);
+            // Read in the copy, the very bytes written over: values worked out from fields that changed since would
+            // undo that change.
+            if (edits.ReadFields is { } asRead && !asRead.SameAs(await FieldsOfAsync(exifTool, Path.Combine(work, written), asRead.Keys, cancellationToken)))
+                throw new FileChangedException("The file's fields have changed since they were read.");
             progress?.Report(0.4);
 
             // The edits, one per line: names checked, values on one plain line or read from a file of their own. A list
@@ -498,6 +708,16 @@ public static partial class ExifTool
     }
 
     /// <summary>
+    /// The fields <paramref name="keys"/> of one file (<see cref="ReadFieldsAsync"/>); throws when it can't be read.
+    /// </summary>
+    private static async Task<IReadOnlyDictionary<string, string>> FieldsOfAsync(string exifTool, string path, IReadOnlyList<string> keys,
+        CancellationToken cancellationToken)
+    {
+        var (fields, error) = (await ReadFieldsAsync(exifTool, [path], keys, cancellationToken: cancellationToken))[path];
+        return fields ?? throw new IOException(error ?? "ExifTool could not read the file.");
+    }
+
+    /// <summary>
     /// A copy of its own to edit, whatever the source's attributes: read-only stays with the original.
     /// </summary>
     private static async Task CopyAsync(string source, string copy, CancellationToken cancellationToken)
@@ -561,7 +781,8 @@ public static partial class ExifTool
 
     /// <summary>
     /// The changes the copy doesn't carry, read back from it: a field set that isn't there, one removed that still is,
-    /// IPTC text beyond ASCII that isn't as asked (IPTC has a character set; a date or a number prints as it likes,
+    /// a value other than asked where the edits want exact values (<see cref="MetadataEdits.ExactValues"/>), IPTC text
+    /// beyond ASCII that isn't as asked (IPTC has a character set; a date or a number prints as it likes,
     /// "45.5" as "45 deg 30' 0.00\""), the editable fields Remove location or Remove everything should have taken, and
     /// what Remove everything should have kept. Null when all is there.
     /// </summary>
@@ -572,7 +793,8 @@ public static partial class ExifTool
         var written = fields.GroupBy(f => f.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
         var remaining = fields.Where(f => f.Editable && !edits.Set.ContainsKey(f.Key)
                                           && (edits.RemoveLocation && IsLocation(f) || edits.RemoveAll && !KeptByRemoveAll(f)));
-        var missing = edits.Set.Where(e => e.Value.Count > 0 && (!written.TryGetValue(e.Key, out var field) || IsIptc(e.Key) && e.Value.Any(item => !item.All(char.IsAscii)) && !field.Items.SequenceEqual(e.Value)))
+        var missing = edits.Set.Where(e => e.Value.Count > 0 && (!written.TryGetValue(e.Key, out var field)
+                                                                 || (edits.ExactValues || IsIptc(e.Key) && e.Value.Any(item => !item.All(char.IsAscii))) && !SameValues(field.Items, e.Value)))
             .Select(e => e.Key)
             .Concat(edits.Remove.Concat(byName).Concat(edits.Set.Where(e => e.Value.Count == 0).Select(e => e.Key)).Where(written.ContainsKey))
             .Concat(remaining.Select(f => f.Key))
@@ -580,6 +802,12 @@ public static partial class ExifTool
             .Distinct().ToList();
         return missing.Count == 0 ? null : string.Join(", ", missing);
     }
+
+    /// <summary>
+    /// The values read back are those written: a date as the same date ("Z" is "+00:00"), the rest as text.
+    /// </summary>
+    private static bool SameValues(IReadOnlyList<string> read, IReadOnlyList<string> asked) =>
+        read.Count == asked.Count && read.Zip(asked).All(p => p.First == p.Second || DateValue.SameAs(p.First, p.Second));
 
     /// <summary>
     /// <paramref name="key"/> ("XMP-dc:Title") when it is a group and a field name and nothing else; throws otherwise,
@@ -632,16 +860,17 @@ public static partial class ExifTool
     /// </summary>
     private static async Task<ProcessResult> RunAsync(string exifTool, string work, IEnumerable<string> options, IEnumerable<string> lines, string path,
         TimeSpan limit, CancellationToken cancellationToken) =>
-        await ProcessRunner.RunAsync(exifTool, await CommandAsync(work, options, lines, path, cancellationToken), limit, cancellationToken, workingDirectory: work);
+        await ProcessRunner.RunAsync(exifTool, await CommandAsync(work, options, lines, [path], cancellationToken), limit, cancellationToken, workingDirectory: work);
 
     /// <summary>The command line for a run in <paramref name="work"/>, with its argument file written.</summary>
-    private static async Task<string[]> CommandAsync(string work, IEnumerable<string> options, IEnumerable<string> lines, string path, CancellationToken cancellationToken)
+    private static async Task<string[]> CommandAsync(string work, IEnumerable<string> options, IEnumerable<string> lines, IReadOnlyList<string> paths,
+        CancellationToken cancellationToken)
     {
         const string argFile = "args.txt";
-        await File.WriteAllTextAsync(Path.Combine(work, argFile), ArgumentFile(PathsInArgumentFile ? [.. lines, path] : lines), new UTF8Encoding(false), cancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(work, argFile), ArgumentFile(PathsInArgumentFile ? [.. lines, .. paths] : lines), new UTF8Encoding(false), cancellationToken);
         // The options first: ExifTool takes "-config" nowhere else.
         string[] command = [.. options, "-charset", "filename=utf8", "-api", "LargeFileSupport=1", "-@", argFile];
-        return PathsInArgumentFile ? command : [.. command, path];
+        return PathsInArgumentFile ? command : [.. command, .. paths];
     }
 
     private static string? ErrorOf(ProcessResult result) =>
@@ -668,6 +897,11 @@ public static partial class ExifTool
 /// A change ExifTool would not write as asked; the message says which (ExifTool's words, in English).
 /// </summary>
 public sealed class MetadataRefusedException(string message) : IOException(message);
+
+/// <summary>
+/// The file no longer holds the fields its values were worked out from (<see cref="MetadataEdits.ReadFields"/>).
+/// </summary>
+public sealed class FileChangedException(string message) : IOException(message);
 
 /// <summary>A file that holds far more metadata than Filee takes in; it can be fine otherwise.</summary>
 public sealed class MetadataTooLargeException(string message) : IOException(message);

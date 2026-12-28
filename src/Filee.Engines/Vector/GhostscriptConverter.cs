@@ -2,9 +2,10 @@
 // EPS/PS → PDF with pdfwrite; PDF → EPS/PS with eps2write/ps2write; EPS/PS → PNG with pngalpha, which keeps a
 // transparent background (through PDF the page would be drawn on white paper). Everything else (EPS → JPG,
 // SVG → EPS, …) is planned through PDF or PNG by the route planner. "Compress PDF" may also run a PDF through pdfwrite
-// (PdfSharpConverter calls CompressPdfAsync; there is no PDF → PDF edge here, so routes don't change), and
-// PdfiumConverter has CMYK pages rendered here for a CMYK JPG or TIFF (RenderCmykAsync). The job queue has every PDF a
-// PDF/A preset writes made PDF/A-2b here (ArchiveAsync), so PDF → PDF/A is the PDFsharp step followed by this one;
+// (PdfSharpConverter calls CompressPdfAsync, and GrayPdfAsync for a Grayscale preset; there is no PDF → PDF edge here,
+// so routes don't change), and PdfiumConverter has CMYK pages rendered here for a CMYK JPG or TIFF (RenderCmykAsync).
+// The job queue has every PDF a PDF/A preset writes made PDF/A-2b here (ArchiveAsync), so PDF → PDF/A is the PDFsharp
+// step followed by this one;
 // links and markup that don't say they print get a copy where they do first (PdfPrintableAnnotations), or PDF/A drops them.
 
 using System.Text;
@@ -120,6 +121,19 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     }
 
     /// <summary>
+    /// Rewrites a PDF in gray (#1930) with pdfwrite: text stays text, vectors stay vectors, pictures become
+    /// /DeviceGray and annotations stay annotations. Pages are never turned into pictures.
+    /// </summary>
+    internal static async Task GrayPdfAsync(string gs, string input, string output, string workDirectory, CancellationToken cancellationToken,
+        IProgress<double>? progress = null)
+    {
+        var target = Path.Combine(NewScratch(workDirectory), "out.pdf");
+        List<string> args = ["-sDEVICE=pdfwrite", "-sColorConversionStrategy=Gray", "-dProcessColorModel=/DeviceGray", "-dAutoRotatePages=/None"];
+        await RunAsync(gs, args, target, input, cancellationToken, progress);
+        File.Move(target, output, overwrite: true);
+    }
+
+    /// <summary>
     /// PDF/A-2b for the job queue (<see cref="IPdfArchiver"/>): a PDF that already says it is PDF/A and wasn't changed
     /// since stays as it is, any other is rewritten by Ghostscript.
     /// </summary>
@@ -225,6 +239,7 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     {
         try
         {
+            Pdf.PdfPreflight.Check(path);
             using var document = PdfReader.Open(path, PdfDocumentOpenMode.Import);
             if (document.Internals.Catalog.Elements.GetDictionary("/Metadata")?.Stream?.UnfilteredValue is not { } xmp)
                 return false;
@@ -240,8 +255,9 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
     /// Renders PDF pages to 8-bit CMYK TIFFs (tiff32nc), one per page in page order, for
     /// <see cref="Pdf.PdfiumConverter"/>, which renders RGB only. DeviceCMYK colours keep the numbers the document
     /// gives them: Ghostscript's default CMYK profile is both their source and the output, so nothing is converted.
-    /// With <paramref name="profile"/> (the document's CMYK output intent) that profile takes both places instead, and
-    /// RGB or ICC-based content is converted into it. Pages are cut to the crop box, as PDFium does.
+    /// With <paramref name="profile"/> (the document's CMYK output intent or the one CMYK ICC profile its ICCBased
+    /// colours embed) that profile takes both places instead, and RGB or other ICC-based content is converted into
+    /// it. Pages are cut to the crop box, as PDFium does.
     /// </summary>
     /// <param name="pages">Zero-based pages, or null for every page.</param>
     internal static async Task<IReadOnlyList<string>> RenderCmykAsync(string gs, string input, IReadOnlyList<int>? pages, int dpi,
@@ -342,13 +358,15 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
 
         var (format, extension) = ImageEncoder.OutputFormat("png", step.Preset.Image);
         var written = new List<string>();
+        // The watermark's logo (#2093), read once for all pages.
+        using var logo = step.Preset.Image.Watermark is { } watermark ? Watermarker.Logo.Open(watermark) : null;
         for (var i = 0; i < files.Count; i++)
         {
             var path = step.Output.Allocate(extension, files.Count > 1 ? $"_p{i + 1}" : null);
             if (path is null)
                 continue;
             using var image = new MagickImage(files[i]);
-            ImageEncoder.ApplyOptions(image, step.Preset.Image, "png");
+            ImageEncoder.ApplyOptions(image, step.Preset.Image, "png", logo);
             image.Write(path, format);
             written.Add(path);
         }
@@ -362,6 +380,7 @@ public sealed class GhostscriptConverter : IConverter, IImageTransformer, IPdfAr
             return null;
         try
         {
+            Pdf.PdfPreflight.Check(step.InputPath);
             using var document = PdfReader.Open(step.InputPath, PdfDocumentOpenMode.Import);
             return PageRange.Parse(step.Preset.Pdf.PageRange, document.PageCount);
         }

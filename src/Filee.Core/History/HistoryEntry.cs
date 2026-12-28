@@ -71,8 +71,9 @@ public sealed class HistoryEntry
             Failures = failures,
             // history.json isn't the place for a PDF password: a retry takes it from the preset again. No Retry for
             // parts of a picture to hide, marks drawn on it, a background set behind it or metadata changes: a Filee
-            // from before them would write the file as it is.
-            Preset = failures.Count > 0 && !job.Preset.Image.HidesAreas && !job.Preset.Image.HasAnnotations
+            // from before them would write the file as it is. Nor for a marked video frame's copy: its note and video
+            // aren't kept in the history, and the frame is gone once Filee quits.
+            Preset = failures.Count > 0 && !job.Preset.Image.HidesAreas && !job.Preset.Image.HasAnnotations && !job.Preset.Image.HasFrame
                      && !job.Preset.Image.AddsBackdrop && !job.Preset.EditsMetadata
                 ? job.Preset.Clone().WithoutPassword(mark: true)
                 : null,
@@ -107,8 +108,15 @@ public sealed class HistoryEntry
                     continue;
                 if (outputs.Count == MaxUndoable)
                     return [];
-                var info = new FileInfo(output);
-                outputs.Add(new HistoryOutput { Path = output, Length = info.Length, WrittenUtc = info.LastWriteTimeUtc });
+                try
+                {
+                    var info = new FileInfo(output);
+                    outputs.Add(new HistoryOutput { Path = output, Length = info.Length, WrittenUtc = info.LastWriteTimeUtc });
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return []; // gone since the check above
+                }
             }
         }
         return outputs;
@@ -144,4 +152,11 @@ public sealed class HistoryFailure
 
     /// <summary>Detail of the reason (an engine's message, the formats of a missing route).</summary>
     public string? ErrorDetail { get; set; }
+
+    /// <summary>
+    /// Retried with the preset its job ran with, it fails again: a watermark with no logo chosen (#2093). The logo is
+    /// chosen in the preset, then the file converted again.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool FailsAgainAsItWas => ErrorKey == "error.watermark_no_logo";
 }

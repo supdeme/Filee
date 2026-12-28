@@ -12,6 +12,20 @@ namespace Filee.App.Views;
 
 public partial class MainWindow : Window
 {
+    /// <summary>
+    /// Asks, on a card over this window, which parts of a bundle file to export or import (the presets and toolbars, the app
+    /// settings, or both). Null when cancelled.
+    /// </summary>
+    public Task<BundleParts?> AskLibraryPartsAsync(bool forImport) => PartsCard.AskAsync(forImport);
+
+    /// <summary>
+    /// Shows the update progress dialog as a card over this window (the update goes on if it is closed).
+    /// </summary>
+    public void ShowUpdateCard(UpdateService updates, ILocalizer loc) => UpdateCard.Show(updates, loc);
+
+    /// <summary>Closes the update progress card, if it is open.</summary>
+    public void HideUpdateCard() => UpdateCard.Hide();
+
     private bool _asking;
     private bool _releasePosted;
     private bool _releasing;

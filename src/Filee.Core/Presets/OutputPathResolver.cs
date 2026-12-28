@@ -10,7 +10,21 @@ namespace Filee.Core.Presets;
 public static partial class OutputPathResolver
 {
     /// <summary>Values available to file name pattern tokens.</summary>
-    public readonly record struct Tokens(string SourcePath, string PresetName, int Index, DateTime Now, bool SourceIsFolder = false);
+    /// <param name="Name">What <c>{name}</c> stands for instead of the source's own name (<see cref="OutputRule.SourceNames"/>).</param>
+    public readonly record struct Tokens(string SourcePath, string PresetName, int Index, DateTime Now, bool SourceIsFolder = false,
+        string? Name = null)
+    {
+        /// <summary>The source's name as <c>{name}</c> gives it: a folder's whole name, a file's without its extension.</summary>
+        public string SourceName => Name ?? (SourceIsFolder
+            ? Path.GetFileName(Path.TrimEndingDirectorySeparator(SourcePath))
+            : FormatRegistry.NameWithoutExtension(SourcePath));
+    }
+
+    /// <summary><paramref name="tokens"/> with the name <paramref name="rule"/> gives their source, if it gives one.</summary>
+    public static Tokens Named(OutputRule rule, Tokens tokens) =>
+        tokens.Name is null && rule.SourceNames?.GetValueOrDefault(Path.TrimEndingDirectorySeparator(Path.GetFullPath(tokens.SourcePath))) is { } name
+            ? tokens with { Name = name }
+            : tokens;
 
     /// <summary>
     /// Computes the output path for one output file.
@@ -20,12 +34,13 @@ public static partial class OutputPathResolver
     /// <param name="targetExtension">Extension of the output, without dot; empty for a folder (archive extraction).</param>
     /// <param name="exists">Returns true if a path is already taken (on disk or reserved by this batch).</param>
     /// <param name="suffix">Optional suffix appended to the name, e.g. <c>"_p3"</c> for page 3.</param>
+    /// <param name="protectedPaths">Batch inputs and completed outputs that must never be overwritten.</param>
     /// <returns>The path to write, or <c>null</c> when the rule says to skip an existing file.</returns>
     public static string? Resolve(OutputRule rule, Tokens tokens, string targetExtension,
-        Func<string, bool> exists, string? suffix = null)
+        Func<string, bool> exists, string? suffix = null, IEnumerable<string>? protectedPaths = null)
     {
         // A folder given as "Photos\" (the command line keeps what was typed) is named and placed like "Photos".
-        tokens = tokens with { SourcePath = Path.TrimEndingDirectorySeparator(tokens.SourcePath) };
+        tokens = Named(rule, tokens with { SourcePath = Path.TrimEndingDirectorySeparator(tokens.SourcePath) });
         var sourceDir = rule.SourceFolders?.GetValueOrDefault(Path.GetFullPath(tokens.SourcePath)) is { } shortcutFolder
             ? Path.GetFullPath(shortcutFolder)
             : string.IsNullOrWhiteSpace(rule.SourceFolder)
@@ -39,29 +54,33 @@ public static partial class OutputPathResolver
             _ => sourceDir,
         };
 
-        var sourceName = tokens.SourceIsFolder ? Path.GetFileName(tokens.SourcePath) : FormatRegistry.NameWithoutExtension(tokens.SourcePath);
-        var name = Sanitize(Rename(ExpandPattern(rule.FileNamePattern, tokens), rule.Renames), sourceName) + suffix;
+        var sourceName = tokens.SourceName;
         var ext = targetExtension.TrimStart('.');
+        // Dots before the extension are part of the name ("test....wav", #2051); only a folder can't end in one.
+        var name = Sanitize(Rename(ExpandPattern(rule.FileNamePattern, tokens), rule.Renames), sourceName, keepEndDots: ext.Length > 0) + suffix;
         string PathFor(string baseName) => Path.Combine(dir, ext.Length == 0 ? baseName : $"{baseName}.{ext}");
         var candidate = PathFor(name);
 
-        // The source file is never overwritten, whatever the policy says.
-        var isSource = PathsEqual(candidate, tokens.SourcePath);
-        if (!isSource && !exists(candidate))
+        // ponytail: A linear scan per candidate suits interactive batches. Index full paths once if large batches need it.
+        bool IsProtected(string path) => PathsEqual(path, tokens.SourcePath)
+            || protectedPaths?.Any(other => PathsEqual(path, other)) == true;
+
+        var isProtected = IsProtected(candidate);
+        if (!isProtected && !exists(candidate))
             return candidate;
         // The save dialog asked about replacing exactly this file ("Ask every time"); any other keeps the policy.
-        if (!isSource && rule.ConfirmedPath is { } confirmed && PathsEqual(candidate, confirmed))
+        if (!isProtected && rule.ConfirmedPath is { } confirmed && PathsEqual(candidate, confirmed))
             return candidate;
 
-        if (!isSource && rule.Conflict == ConflictPolicy.Overwrite)
+        if (!isProtected && rule.Conflict == ConflictPolicy.Overwrite)
             return candidate;
-        if (!isSource && rule.Conflict == ConflictPolicy.Skip)
+        if (!isProtected && rule.Conflict == ConflictPolicy.Skip)
             return null;
 
         for (var n = 2; ; n++)
         {
             candidate = PathFor($"{name} ({n})");
-            if (!exists(candidate) && !PathsEqual(candidate, tokens.SourcePath))
+            if (!exists(candidate) && !IsProtected(candidate))
                 return candidate;
         }
     }
@@ -128,7 +147,7 @@ public static partial class OutputPathResolver
         // having the token inside the inserted name expanded too.
         return Token().Replace(pattern, match => match.Groups[1].Value.ToLowerInvariant() switch
         {
-            "name" => tokens.SourceIsFolder ? Path.GetFileName(Path.TrimEndingDirectorySeparator(tokens.SourcePath)) : FormatRegistry.NameWithoutExtension(tokens.SourcePath),
+            "name" => tokens.SourceName,
             "ext" => tokens.SourceIsFolder ? "" : FormatRegistry.ExtensionOf(tokens.SourcePath),
             "preset" => tokens.PresetName,
             "date" => tokens.Now.ToString("yyyyMMdd"),
@@ -140,16 +159,55 @@ public static partial class OutputPathResolver
     [GeneratedRegex(@"\{(name|ext|preset|date|time|index)\}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Token();
 
+    /// <summary>
+    /// <paramref name="name"/> as a pattern that writes it as it is: a pattern has no escape, so a token in it
+    /// ("Minutes {date}") becomes "(date)" rather than today's date.
+    /// </summary>
+    public static string Literal(string name) => Token().Replace(name, "($1)");
+
+    /// <summary>
+    /// <paramref name="name"/> cut to whole characters within <paramref name="maxBytes"/> UTF-8 bytes, so a longer name
+    /// built from it still fits the 255 bytes a file name may have.
+    /// </summary>
+    public static string Shortened(string name, int maxBytes)
+    {
+        if (Encoding.UTF8.GetByteCount(name) <= maxBytes)
+            return name;
+        var kept = new StringBuilder();
+        var bytes = 0;
+        var characters = System.Globalization.StringInfo.GetTextElementEnumerator(name);
+        while (characters.MoveNext())
+        {
+            var character = characters.GetTextElement();
+            bytes += Encoding.UTF8.GetByteCount(character);
+            if (bytes > maxBytes)
+                break;
+            kept.Append(character);
+        }
+        return kept.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// A name without the number <see cref="Resolve"/> gives a name already taken ("photo (2)" → "photo").
+    /// </summary>
+    public static string WithoutCopyNumber(string name) => CopyNumber().Replace(name, "");
+
+    [GeneratedRegex(@" \(\d+\)$", RegexOptions.CultureInvariant)]
+    private static partial Regex CopyNumber();
+
     /// <summary>Removes characters that are invalid in file names on any supported OS.</summary>
-    public static string Sanitize(string name, string fallback)
+    /// <param name="keepEndDots">Keeps dots at the end: the name gets an extension after them.</param>
+    public static string Sanitize(string name, string fallback, bool keepEndDots = false)
     {
         var invalid = Path.GetInvalidFileNameChars().Concat(['<', '>', ':', '"', '/', '\\', '|', '?', '*']).ToHashSet();
         var sb = new StringBuilder(name.Length);
         foreach (var c in name)
             sb.Append(invalid.Contains(c) || char.IsControl(c) ? '_' : c);
 
-        var result = sb.ToString().Trim().TrimEnd('.');
-        return result.Length == 0 ? fallback : result;
+        var result = sb.ToString().Trim();
+        if (!keepEndDots)
+            result = result.TrimEnd('.');
+        return result.TrimEnd('.').Length == 0 ? fallback : result;
     }
 
     private static bool PathsEqual(string a, string b) =>

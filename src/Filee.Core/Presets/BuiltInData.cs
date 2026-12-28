@@ -23,6 +23,21 @@ public static class BuiltInData
     /// <summary>The "PDF/A" preset (#1367): any PDF Filee writes, PDF → PDF too, made PDF/A-2b for archiving.</summary>
     public const string PdfAId = "pdf-a";
 
+    /// <summary>The "Flatten PDF" preset (#2140): annotations and form fields drawn into the pages.</summary>
+    public const string FlattenPdfId = "flatten-pdf";
+
+    /// <summary>The "Rasterize PDF" preset (#2417): every page rendered into a picture, an image-only PDF.</summary>
+    public const string RasterizePdfId = "rasterize-pdf";
+
+    /// <summary>The "Clean up PDF" preset (#2091): a PDF without what isn't drawn on its pages, checked before it is written.</summary>
+    public const string CleanUpPdfId = "clean-up-pdf";
+
+    /// <summary>The "Frames to video" preset (#2033): numbered image sequences into one video per sequence.</summary>
+    public const string FramesToVideoId = "frames-to-video";
+
+    /// <summary>The "Sign PDF" tool (#2290): drawn, typed or photographed signatures put on a copy of a PDF.</summary>
+    public const string PdfSignId = "tool-pdf-sign";
+
     /// <summary>Whether a conversion target accepts a folder directly.</summary>
     public static bool SupportsFolderTarget(string target) => target is "iso" or "zip" or "7z" or "tar" or "tgz" or "tbz2" or "txz";
 
@@ -32,6 +47,9 @@ public static class BuiltInData
 
     /// <summary>The preset that makes Valve textures (.vtf).</summary>
     public const string VtfId = "to-vtf";
+
+    /// <summary>The preset that writes an IEC 61174 ECDIS route (.rtz).</summary>
+    public const string RtzId = "to-rtz";
 
     /// <summary>Creates the default preset list.</summary>
     public static List<Preset> CreatePresets() =>
@@ -57,6 +75,12 @@ public static class BuiltInData
         {
             Id = "half-size", NameKey = "preset.half_size", TargetFormat = SameAsSource,
             Image = { Resize = ResizeMode.Percent, ResizePercent = 50 }, Output = { FileNamePattern = "{name}_50" },
+        },
+        // Mirror of "Half size" (#2143, added to existing libraries in settings schema 123): on no donut, in the palette only.
+        new()
+        {
+            Id = "double-size", NameKey = "preset.double_size", TargetFormat = SameAsSource,
+            Image = { Resize = ResizeMode.Percent, ResizePercent = 200 }, Output = { FileNamePattern = "{name}_200" },
         },
         new()
         {
@@ -84,10 +108,12 @@ public static class BuiltInData
         },
         .. ImageEditPresets(),
         .. HidePresets(),
+        .. CleanPresets(),
         .. AnnotatePresets(),
         .. BackgroundPresets(),
         .. MetadataPresets(),
         .. UpscalePresets(),
+        .. ShiftDatesPresets(),
         new()
         {
             Id = "tool-sheet-studio", NameKey = "preset.sheet_studio", TargetFormat = "pdf",
@@ -107,6 +133,12 @@ public static class BuiltInData
         {
             Id = "tool-pdf-add", NameKey = "preset.pdf_add", TargetFormat = SameAsSource,
             Kind = PresetKind.Tool, Output = { FileNamePattern = "{name}_merged" },
+        },
+        // "Sign PDF" (#2290): in the library, on no donut. Its output never replaces the original.
+        new()
+        {
+            Id = PdfSignId, NameKey = "preset.pdf_sign", TargetFormat = SameAsSource,
+            Kind = PresetKind.Tool, Output = { FileNamePattern = "{name}_signed" },
         },
         new()
         {
@@ -151,6 +183,10 @@ public static class BuiltInData
         .. PdfCompressionPresets(),
         .. OcrPresets(),
         .. PdfAPresets(),
+        .. CleanScanPresets(),
+        .. FlattenPdfPresets(),
+        .. RasterizePdfPresets(),
+        .. CleanUpPdfPresets(),
         .. PdfSlidesPresets(),
         .. FramePresets(),
         .. MotionPhotoPresets(),
@@ -158,6 +194,7 @@ public static class BuiltInData
         .. ClipPresets(),
         .. CropVideoPresets(),
         .. MediaToolPresets(),
+        .. FrameSequencePresets(),
         .. MergeImagesPresets(),
         new() { Id = "to-docx", Name = "DOCX", TargetFormat = "docx" },
         new() { Id = "to-hwpx", Name = "HWPX", TargetFormat = "hwpx" },
@@ -169,13 +206,39 @@ public static class BuiltInData
         new() { Id = "to-html", Name = "HTML", TargetFormat = "html" },
         .. SpreadsheetPresets(),
         .. CatalogPresets(),
+        .. EmbroideryPresets(),
         .. DataPresets(),
         .. SequenceAlignmentPresets(),
+        // GenBank target from SnapGene .dna (#2259, added in settings schema 142): in the palette only, in the
+        // Science & medical field (off in a new install).
+        new() { Id = "to-gb", Name = "GenBank", TargetFormat = "gb" },
+        .. TimelinePresets(),
         .. CodecAndSubtitlePresets(),
         .. ModelPresets(),
         .. SourceModelPresets(),
         .. GeoPresets(),
+        .. GeoRasterPresets(),
+        // ECDIS route exchange XML (IEC 61174, #1998, added to the library in settings schema 131): in the palette
+        // only, in the Maps field (off in a new install).
+        new() { Id = RtzId, Name = "RTZ", TargetFormat = "rtz" },
         .. TracePresets(),
+        // "Save as it is" (#1617): keeps a file as it is in the browser downloads folder. In the library only, on no donut, and
+        // only for new installs: no settings step adds it to an existing library.
+        new()
+        {
+            Id = "save-browser", NameKey = "preset.save_browser", TargetFormat = Preset.CopyTarget, Kind = PresetKind.CopyToFolder,
+            Output = { Location = OutputLocation.CustomFolder, BrowserSaveFolder = true },
+        },
+    ];
+
+    /// <summary>
+    /// Embroidery targets: a design becomes DST, Janome JEF or Brother PES.
+    /// </summary>
+    public static List<Preset> EmbroideryPresets() =>
+    [
+        new() { Id = "to-dst", Name = "DST", TargetFormat = "dst" },
+        new() { Id = "to-jef", Name = "JEF", TargetFormat = "jef" },
+        new() { Id = "to-pes", Name = "PES", TargetFormat = "pes" },
     ];
 
     /// <summary>
@@ -193,7 +256,7 @@ public static class BuiltInData
         new()
         {
             Id = "for-discord", NameKey = "preset.for_discord", TargetFormat = "mp4",
-            Media = { MaxSizeMb = 10 }, Output = { FileNamePattern = "{name}_discord" },
+            Media = { MaxSizeMb = 20 }, Output = { FileNamePattern = "{name}_discord" },
         },
         new()
         {
@@ -329,6 +392,23 @@ public static class BuiltInData
         },
     ];
 
+    /// <summary>Id of the built-in "Clean" tool (settings schema 139).</summary>
+    public const string CleanId = "tool-clean";
+
+    /// <summary>
+    /// "Clean" (settings schema 139): personal and secret information covered, metadata removed and the file shrunk to
+    /// a size, before a picture or a PDF is shared. In the palette, on no donut (the faces of #806 are full); it opens
+    /// from its own keyboard shortcut and the file manager's "Clean with Filee" as well.
+    /// </summary>
+    public static List<Preset> CleanPresets() =>
+    [
+        new()
+        {
+            Id = CleanId, NameKey = "preset.clean", TargetFormat = SameAsSource,
+            Kind = PresetKind.Tool, Tool = Preset.CleanTool, Output = { FileNamePattern = CleanTool.FileNamePattern }, Clean = new(),
+        },
+    ];
+
     /// <summary>Id of the built-in "Annotate" tool (settings schema 60): in the palette, on no donut.</summary>
     public const string AnnotateId = "tool-annotate";
 
@@ -390,6 +470,23 @@ public static class BuiltInData
         {
             Id = UpscaleId, NameKey = "preset.upscale", TargetFormat = SameAsSource,
             Kind = PresetKind.Tool, Tool = Preset.UpscaleTool, Output = { FileNamePattern = "{name}_upscaled" },
+        },
+    ];
+
+    /// <summary>Id of the built-in "Shift dates" tool (settings schema 149): in the palette, on no donut.</summary>
+    public const string ShiftDatesId = "tool-shift-dates";
+
+    /// <summary>
+    /// "Shift dates" (settings schema 149, #2094): the dates of many photos moved at once, set from the first photo's
+    /// time or told in another time zone, written with ExifTool, the picture untouched. In the palette only, after
+    /// Upscale.
+    /// </summary>
+    public static List<Preset> ShiftDatesPresets() =>
+    [
+        new()
+        {
+            Id = ShiftDatesId, NameKey = "preset.shift_dates", TargetFormat = SameAsSource,
+            Kind = PresetKind.Tool, Tool = Preset.ShiftDatesTool, Output = { FileNamePattern = "{name}_shifted" },
         },
     ];
 
@@ -465,6 +562,19 @@ public static class BuiltInData
     ];
 
     /// <summary>
+    /// "Frames to video" (#2033, added in settings schema 118): numbered image sequences grouped by folder, prefix and
+    /// extension, sorted numerically and encoded at a fixed frame rate (25 fps by default). On no donut, in the palette.
+    /// </summary>
+    public static List<Preset> FrameSequencePresets() =>
+    [
+        new()
+        {
+            Id = FramesToVideoId, NameKey = "preset.frames_to_video", TargetFormat = "mp4",
+            Media = { FrameSequence = true },
+        },
+    ];
+
+    /// <summary>
     /// "Merge images" (issue #645, added in settings schema 53): the dropped pictures, in the order set in the merge
     /// order window, as one image, one under another or side by side, in the first picture's format. Quality 90 as the
     /// JPG preset. On the back of the images donut next to "Merge PDF", where it took the slot of "GIF".
@@ -501,6 +611,62 @@ public static class BuiltInData
         {
             Id = "searchable-pdf", NameKey = "preset.searchable_pdf", TargetFormat = "pdf",
             Pdf = { Ocr = true }, Output = { FileNamePattern = "{name}_searchable" },
+        },
+    ];
+
+    /// <summary>
+    /// "Clean scan" (#1512, added in settings schema 116): photos of paper pages straightened, trimmed and evened out,
+    /// in grey, merged into one PDF like "Merge PDF". A4 at 200 dpi at most, JPEG 80, on A4 pages (each its own way up)
+    /// rather than at the photo's own 72 or 96 dpi. On no donut, after "PDF/A".
+    /// </summary>
+    public static List<Preset> CleanScanPresets() =>
+    [
+        new()
+        {
+            Id = "clean-scan", NameKey = "preset.clean_scan", TargetFormat = "pdf",
+            Image = { CleanScan = CleanScanMode.Grey, Resize = ResizeMode.LongEdge, LongEdge = 2339, Quality = 80, Dpi = 200 },
+            Pdf = { MergeIntoSingle = true, PageSize = PdfPageSize.A4 }, Output = { FileNamePattern = "{name}_scan" },
+        },
+    ];
+
+    /// <summary>
+    /// "Flatten PDF" (#2140, added in settings schema 138): the annotations and form fields a PDF shows drawn into its
+    /// pages. On no donut, after "Clean scan".
+    /// </summary>
+    public static List<Preset> FlattenPdfPresets() =>
+    [
+        new()
+        {
+            Id = FlattenPdfId, NameKey = "preset.flatten_pdf", TargetFormat = "pdf",
+            Pdf = { Flatten = true }, Output = { FileNamePattern = "{name}_flat" },
+        },
+    ];
+
+    /// <summary>
+    /// "Rasterize PDF" (#2417, added in settings schema 147): every page drawn into one picture and the pictures
+    /// written into a new PDF, so the text layer, the annotations and the form fields aren't there any more. On no
+    /// donut, like "Flatten PDF".
+    /// </summary>
+    public static List<Preset> RasterizePdfPresets() =>
+    [
+        new()
+        {
+            Id = RasterizePdfId, NameKey = "preset.rasterize_pdf", TargetFormat = "pdf",
+            Pdf = { Rasterize = true }, Output = { FileNamePattern = "{name}_raster" },
+        },
+    ];
+
+    /// <summary>
+    /// "Clean up PDF" (#2091, added in settings schema 148): the document information, XMP, attachments, scripts and
+    /// actions, links, comments, form values and earlier saved versions of a PDF taken out, and the copy checked before
+    /// it is written. On no donut, after "Flatten PDF".
+    /// </summary>
+    public static List<Preset> CleanUpPdfPresets() =>
+    [
+        new()
+        {
+            Id = CleanUpPdfId, NameKey = "preset.clean_up_pdf", TargetFormat = "pdf",
+            Pdf = { CleanUp = true }, Output = { FileNamePattern = "{name}_clean" },
         },
     ];
 
@@ -633,6 +799,35 @@ public static class BuiltInData
     ];
 
     /// <summary>
+    /// Geospatial raster presets (#155): colour-mapped PNG previews (added in settings schema 107) and GeoTIFF band
+    /// splitting / stacking (added in settings schema 115). In the palette only, after the geospatial vector presets,
+    /// in the Maps field (off in a new install).
+    /// </summary>
+    public static List<Preset> GeoRasterPresets() =>
+    [
+        new()
+        {
+            Id = "geo-colours-terrain", NameKey = "preset.geo_colours_terrain", TargetFormat = "png",
+            Image = { RasterColours = RasterColours.Terrain }, Output = { FileNamePattern = "{name}_colours" },
+        },
+        new()
+        {
+            Id = "geo-colours-viridis", NameKey = "preset.geo_colours_viridis", TargetFormat = "png",
+            Image = { RasterColours = RasterColours.Viridis }, Output = { FileNamePattern = "{name}_colours" },
+        },
+        new()
+        {
+            Id = "geo-split-bands", NameKey = "preset.geo_split_bands", TargetFormat = "tiff",
+            Image = { RasterBands = RasterBands.Split }, Output = { Location = OutputLocation.Subfolder, SubfolderName = "{name}" },
+        },
+        new()
+        {
+            Id = "geo-stack-bands", NameKey = "preset.geo_stack_bands", TargetFormat = "tiff",
+            Image = { RasterBands = RasterBands.Stack }, Output = { FileNamePattern = "{name}_stacked" },
+        },
+    ];
+
+    /// <summary>
     /// Targets of the formats added in settings schema 6: images, vector, office, e-books, video, audio, archives,
     /// CAD and fonts (see SettingsMigrations).
     /// </summary>
@@ -691,6 +886,11 @@ public static class BuiltInData
             Id = RingtoneId, NameKey = "preset.iphone_ringtone", TargetFormat = "m4r",
             Media = { RingtoneStart = 0, RingtoneLength = MediaOptions.DefaultRingtoneLength, AskRingtonePart = true },
         },
+        // Sheet music notation from MIDI (#382, added to the library in settings schema 136): in the palette only, in
+        // the Pro audio field (off in a new install).
+        new() { Id = "to-musicxml", Name = "MusicXML", TargetFormat = "musicxml" },
+        // MIDI from MusicXML or compressed MXL (#2236): palette only, in the Pro audio field.
+        new() { Id = "to-mid", Name = "MIDI", TargetFormat = "mid" },
 
         // Archives
         new() { Id = "to-iso", NameKey = "preset.iso_image", TargetFormat = "iso" },
@@ -786,6 +986,15 @@ public static class BuiltInData
     ];
 
     /// <summary>
+    /// Final Cut Pro 7 XML target (#588, added in settings schema 135): in the palette only, in the Video production &amp;
+    /// broadcast field (off in a new install). Turns FCPXML timelines into the .xml Premiere Pro and DaVinci Resolve import.
+    /// </summary>
+    public static List<Preset> TimelinePresets() =>
+    [
+        new() { Id = "to-fcp7xml", Name = "FCP7 XML", TargetFormat = "fcp7xml" },
+    ];
+
+    /// <summary>
     /// Creates the defaults for new libraries and explicit resets: conversions on the front, tools first on the
     /// back, then less common conversions when there is room. Each face holds at most eight slices. Every donut of
     /// <see cref="ProfilesSchema58"/> needs its layout here; a donut added later is added in this method, not to
@@ -833,6 +1042,18 @@ public static class BuiltInData
             };
             (profile.PresetIds, profile.BackPresetIds) = layout;
         }
+        // Embroidery designs get their own donut, before the vector one, which gives up their extensions to it.
+        var embroidery = new ToolbarProfile
+        {
+            Id = "embroidery",
+            NameKey = "profile.embroidery",
+            Extensions = ["dst", "jef", "pes"],
+            PresetIds = ["to-dst", "to-jef", "to-pes", "to-png", "to-pdf", "to-svg"],
+            BackPresetIds = ["to-jpg", "to-webp", "to-tiff", "to-dxf", "zip-all"],
+        };
+        var vectorAt = profiles.FindIndex(p => p.Id == "vector");
+        profiles[vectorAt].Extensions.RemoveAll(e => embroidery.Extensions.Contains(e, StringComparer.OrdinalIgnoreCase));
+        profiles.Insert(vectorAt, embroidery);
         var folders = new ToolbarProfile
         {
             Id = "folders",
@@ -909,7 +1130,7 @@ public static class BuiltInData
     public static readonly IReadOnlyList<string> PdfDonutBefore18 =
         ["to-png", "to-jpg", "pdf-long-image", "to-docx", "to-txt", "to-md", "to-epub", "to-hwpx", "to-hwp", "to-tiff", "pdf-split", "merge-pdf"];
 
-    /// <summary>Excel, OpenDocument and CSV sheets (split from "office" in settings schema 5).</summary>
+    /// <summary>Excel, OpenDocument, CSV and jamovi OMV sheets (split from "office" in settings schema 5; OMV in schema 112; XLSB in schema 119).</summary>
     public static ToolbarProfile SpreadsheetProfile() => new()
     {
         Id = "spreadsheets",
@@ -1026,7 +1247,7 @@ public static class BuiltInData
         return profiles;
     }
 
-    /// <summary>3D models: GLB, glTF, STL, OBJ, 3MF, PLY (added in settings schema 15, after "data"), FBX (schema 22).</summary>
+    /// <summary>3D models: GLB, glTF, STL, OBJ, 3MF, PLY (added in settings schema 15, after "data"), FBX (schema 22), 3DS (schema 109).</summary>
     public static ToolbarProfile ModelProfile() => new()
     {
         Id = "models",
@@ -1047,9 +1268,9 @@ public static class BuiltInData
         BackPresetIds = ["zip-all"],
     };
 
-    /// <summary>Every file extension of the formats in <paramref name="category"/>.</summary>
+    /// <summary>Every file extension of the readable formats in <paramref name="category"/>.</summary>
     public static List<string> ExtensionsOf(FormatCategory category) =>
-        FormatRegistry.Known.Where(f => f.Category == category)
+        FormatRegistry.Known.Where(f => f.Category == category && f.Readable)
             .SelectMany(f => f.Extensions)
             .Where(e => e.Length > 0)
             .ToList();

@@ -37,8 +37,15 @@ public sealed class MacOSPlatformServices : IPlatformServices
 
     public string? ShortcutTarget(string path) => NativeMethods.AliasTarget(path);
 
-    public bool IsFileManagerAt(int x, int y) =>
-        string.Equals(ProcessNameAt(x, y), "Finder", StringComparison.OrdinalIgnoreCase);
+    public bool IsFileManagerAt(int x, int y) => IsFileManager(ProcessNameAt(x, y));
+
+    // Window owner names (kCGWindowOwnerName) of file managers a drag gesture starts over: Finder, and QSpace / QSpace Pro
+    // (com.jinghaoshe.qspace, com.jinghaoshe.qspace.pro), which drag files out as public.file-url like Finder (#2463).
+    private static readonly HashSet<string> FileManagers = new(StringComparer.OrdinalIgnoreCase) { "Finder", "QSpace", "QSpace Pro" };
+
+    /// <summary>True for a recognized macOS file manager's window owner name.</summary>
+    public static bool IsFileManager(string? processName) =>
+        processName is not null && FileManagers.Contains(processName);
 
     public string? ProcessNameAt(int x, int y) => NativeMethods.ProcessNameAt(x, y);
 
@@ -78,11 +85,24 @@ public sealed class MacOSPlatformServices : IPlatformServices
     // AppKit exposes no public system drag-distance preference; match its usual four-point threshold.
     public int SystemDragThreshold => 4;
 
+    public PhysicalMemory? ReadPhysicalMemory() => NativeMethods.ReadPhysicalMemory();
+
     public bool PrefersReducedMotion => NativeMethods.PrefersReducedMotion();
+
+    public bool? StartsWithSystem()
+    {
+        // No agent yet (a first start, or one about to be written): the setting decides, so a new install keeps its
+        // default of starting with the system. Only the switch in System Settings overrides it.
+        if (!File.Exists(LaunchAgentPath))
+            return null;
+        return NativeMethods.LegacyAgentStatus(LaunchAgentPath) is { } status
+            ? MacOSIntegrationFiles.StartsAtSignIn(status)
+            : null;
+    }
 
     public void SetStartWithSystem(bool enabled, string executablePath)
     {
-        var path = Path.Combine(UserLibrary, "LaunchAgents", "com.filee.app.plist");
+        var path = LaunchAgentPath;
         if (!enabled)
         {
             File.Delete(path);
@@ -92,7 +112,16 @@ public sealed class MacOSPlatformServices : IPlatformServices
         RequireExecutable(executablePath);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, MacOSIntegrationFiles.LaunchAgent(executablePath), new UTF8Encoding(false));
+        // macOS may still have the agent turned off under Login Items & Extensions > Allow in the Background.
+        if (NativeMethods.LegacyAgentStatus(path) == MacOSIntegrationFiles.StatusRequiresApproval)
+            throw new StartupEntryNotKeptException(
+                $"LaunchAgent '{MacOSIntegrationFiles.AgentLabel}' is disabled in macOS Login Items & Extensions.",
+                "general.startup_blocked_background");
     }
+
+    private static string LaunchAgentPath =>
+        Path.Combine(UserLibrary, "LaunchAgents", MacOSIntegrationFiles.AgentLabel + ".plist");
+
 
     /// <summary>
     /// Shows or hides Filee's own service in Finder's right-click menu (the same switch as System Settings >

@@ -68,11 +68,15 @@ namespace Filee.Core.Conversion;
 /// WeasyPrint's HTML → PDF serves pages, Markdown and e-mails, which become HTML first, but must not become a hop for
 /// a Word document or an e-book that the HTML writers could also turn into a page.
 /// </param>
+/// <param name="Invoice">
+/// The edge lays an electronic invoice out as a page. It is used only for a file that is one (<see cref="IInvoiceCheck"/>):
+/// other files of the same format are data, and their routes don't know the edge.
+/// </param>
 public readonly record struct ConversionEdge(
     string From, string To, int Cost = 10, bool ImageSourcesOnly = false, bool NotForImageSources = false,
     bool DirectOnly = false, bool FrameSequence = false, bool Unshaped = false, bool MotionPhoto = false, bool LivePhoto = false,
     bool Ocr = false, bool Caption = false, bool Translate = false, bool Metadata = false, bool Upscale = false,
-    IReadOnlyList<string>? Sources = null);
+    IReadOnlyList<string>? Sources = null, bool Invoice = false);
 
 /// <summary>
 /// A conversion an engine refuses with a reason the user can act on, shown in their language (the file's
@@ -129,6 +133,10 @@ public interface IOutputAllocator
 /// Records a note on a step that worked, as a localization key (e.g. <c>notice.pdf_not_smaller</c>): shown with the
 /// file's result. Null when nobody listens.
 /// </param>
+/// <param name="CountedNotice">
+/// Like <paramref name="Notice"/>, with what it counted: localization keys that take the count as <c>{0}</c>
+/// ("tables: {0}"), shown after it. Null when nobody listens.
+/// </param>
 /// <param name="MissingFonts">
 /// Reports document font families that aren't installed (and have no known metric-compatible installed substitute).
 /// Rendering continues: graphical clients can offer trusted sources without blocking CLI or watched jobs.
@@ -157,10 +165,23 @@ public sealed record ConversionStep(
     Action<IReadOnlyList<string>>? MissingFonts = null,
     string? OriginalSourcePath = null,
     bool Caption = false,
-    bool Translate = false)
+    bool Translate = false,
+    Action<string, IReadOnlyList<NoticeCount>>? CountedNotice = null)
 {
     /// <summary>The converter that will consume this step's output, if the route continues.</summary>
     public string? NextConverterId { get; init; }
+
+    /// <summary>The password of an encrypted archive, when one was given or asked for (#1791); null otherwise.</summary>
+    public ArchivePassword? ArchivePassword { get; init; }
+
+    /// <summary>
+    /// The route's result is a part the job joins with others (a merged PDF's pages, a multi-page TIFF's, a video's
+    /// pictures, merged images), not a file of its own.
+    /// </summary>
+    public bool ForJoining { get; init; }
+
+    /// <summary>The step writes the conversion's output: the route ends here and the job joins nothing.</summary>
+    public bool WritesOutput => NextConverterId is null && !ForJoining;
 }
 
 /// <summary>
@@ -204,6 +225,20 @@ public interface IImageTransformer
 }
 
 /// <summary>
+/// An engine that can cheaply estimate the working memory a conversion step needs from its input file's header
+/// (width, height, channels and bit depth) before starting it, so <see cref="ImageMemoryGate"/> can hold back new
+/// parallel starts when free physical memory is low.
+/// </summary>
+public interface IMemoryEstimator
+{
+    /// <summary>
+    /// Estimated working memory in bytes for converting <paramref name="inputPath"/> from <paramref name="from"/>
+    /// to <paramref name="to"/>, or 0 when it cannot be read cheaply.
+    /// </summary>
+    long EstimateBytes(string inputPath, string from, string to);
+}
+
+/// <summary>
 /// The scripts of a file's text an engine would draw wrong, from one scan.
 /// </summary>
 /// <param name="NeedsShaping">
@@ -232,6 +267,17 @@ public interface ITextShapingCheck
     /// </summary>
     /// <param name="sourceFormat">Format id of the file.</param>
     TextScripts ScanScripts(string sourcePath, string sourceFormat);
+}
+
+/// <summary>
+/// An engine that tells electronic invoices from other files of the same format (XML). <see cref="JobQueue"/> asks before
+/// planning: only the routes of an invoice take the <see cref="ConversionEdge.Invoice"/> edges.
+/// </summary>
+public interface IInvoiceCheck
+{
+    /// <summary>True for an electronic invoice Filee reads. Quick: it looks at the start of the file only.</summary>
+    /// <param name="format">Format id of the file.</param>
+    bool IsInvoice(string path, string format);
 }
 
 /// <summary>
@@ -268,7 +314,8 @@ public interface IAudioCopyTarget
 /// <summary>A PDF to merge and the name of its original source file.</summary>
 /// <param name="PdfPath">The PDF path, possibly produced by conversion or OCR.</param>
 /// <param name="SourceName">The original source's basename, including its extension, without directories.</param>
-public sealed record PdfMergeInput(string PdfPath, string SourceName);
+/// <param name="BlankPageAfter">Whether to put a blank page after this source in the merged PDF.</param>
+public sealed record PdfMergeInput(string PdfPath, string SourceName, bool BlankPageAfter = false);
 
 /// <summary>The paper size and orientation shared by every page of a merged PDF.</summary>
 /// <param name="Paper">The target paper, or the visible physical size of the first imported page.</param>
@@ -338,21 +385,23 @@ public interface ITiffMerger
 }
 
 /// <summary>
-/// Joins several videos or audio files into one, one after the other, or turns pictures into one video ("Merge
-/// videos", "Merge audio", "Video from images"). Implemented by the FFmpeg engine; <see cref="JobQueue"/> uses it when
-/// a preset joins files (<see cref="Preset.JoinsIntoOneMedia"/>).
+/// Joins several videos or audio files into one, one after the other, turns pictures into one slideshow video, or
+/// encodes a numbered image sequence into one video ("Merge videos", "Merge audio", "Video from images", "Frames to
+/// video"). Implemented by the FFmpeg engine; <see cref="JobQueue"/> uses it for <see cref="Preset.JoinsIntoOneMedia"/>
+/// and <see cref="Preset.EncodesFrameSequence"/>.
 /// </summary>
 public interface IMediaJoiner
 {
     /// <summary>
     /// Writes every file of <paramref name="inputPaths"/>, in order, into <paramref name="outputPath"/>: video or audio
-    /// clips back to back, or pictures shown one after the other (<see cref="MediaOptions.Slideshow"/>). Into MP4,
-    /// audio files among the videos are music: played in their order under the videos (<see cref="MediaOptions.LoopMusic"/>).
+    /// clips back to back, pictures shown one after the other (<see cref="MediaOptions.Slideshow"/>), or a numbered
+    /// image sequence (<see cref="MediaOptions.FrameSequence"/>). Into MP4, audio files among the videos are music:
+    /// played in their order under the videos (<see cref="MediaOptions.LoopMusic"/>).
     /// </summary>
-    /// <param name="inputPaths">Videos, audio files, or pictures (PNG, as the image engines wrote them).</param>
+    /// <param name="inputPaths">Videos, audio files, or pictures (frames directly readable by FFmpeg, or intermediate PNGs).</param>
     /// <param name="outputPath">File to create; removed again when the join fails.</param>
-    /// <param name="format">Target format id, <c>"mp4"</c> or <c>"m4a"</c>.</param>
-    /// <param name="preset">Options, e.g. <see cref="MediaOptions.SlideSeconds"/>.</param>
+    /// <param name="format">Target format id, e.g. <c>"mp4"</c>, <c>"mov"</c>, <c>"mkv"</c>, <c>"webm"</c> or <c>"m4a"</c>.</param>
+    /// <param name="preset">Options, e.g. <see cref="MediaOptions.SlideSeconds"/> or <see cref="MediaOptions.SequenceFrameRate"/>.</param>
     /// <param name="workDirectory">Scratch directory for intermediate files; deleted after the job.</param>
     Task JoinAsync(IReadOnlyList<string> inputPaths, string outputPath, string format, Preset preset,
         string workDirectory, IProgress<double>? progress, CancellationToken cancellationToken);
@@ -379,6 +428,24 @@ public interface IImageJoiner
     /// <param name="outputPath">File to create.</param>
     /// <param name="format">Target format id, one <see cref="CanWrite"/> takes.</param>
     Task JoinAsync(IReadOnlyList<(string Path, string Format)> inputs, string outputPath, string format, ImageOptions options,
+        IProgress<double>? progress, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Stacks the bands of two or more GeoTIFF rasters, in order, into one multi-band GeoTIFF ("Stack bands"). Implemented
+/// by the ImageMagick engine; <see cref="JobQueue"/> uses it when a preset stacks bands (<see cref="Preset.StacksBands"/>).
+/// </summary>
+public interface IRasterBandStacker
+{
+    /// <summary>
+    /// Reads the GeoTIFFs of <paramref name="inputPaths"/> in order, checks that their size, sample type, grid and
+    /// no-data value match, and writes every band in order into <paramref name="outputPath"/> with the first file's
+    /// GeoTIFF tags.
+    /// </summary>
+    /// <param name="inputPaths">GeoTIFF files to stack, in band order.</param>
+    /// <param name="outputPath">File to create.</param>
+    /// <param name="options">TIFF output options (compression, DPI).</param>
+    Task StackAsync(IReadOnlyList<string> inputPaths, string outputPath, ImageOptions options,
         IProgress<double>? progress, CancellationToken cancellationToken);
 }
 

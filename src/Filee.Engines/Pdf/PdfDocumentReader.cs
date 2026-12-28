@@ -18,7 +18,8 @@
 //
 // Tables drawn with lines become tables (PdfDocumentReader.Tables). Not converted: tables without rules (their cells
 // come out as paragraphs in reading order), other vector drawings on text pages, annotations other than links, form
-// fields.
+// fields. Text light enough to be invisible without such a drawing behind it (white on a dark band) is written in the
+// automatic colour, so it stays readable on the white paper.
 
 using System.Text;
 using System.Text.RegularExpressions;
@@ -66,6 +67,12 @@ internal sealed partial class PdfDocumentReader
         ["CourierNewPS"] = "Courier New",
         ["CourierNewPSMT"] = "Courier New",
         ["MalgunGothic"] = "Malgun Gothic",
+        ["MicrosoftYaHei"] = "Microsoft YaHei",
+        ["MicrosoftYaHeiUI"] = "Microsoft YaHei UI",
+        ["MicrosoftJhengHei"] = "Microsoft JhengHei",
+        ["MicrosoftJhengHeiUI"] = "Microsoft JhengHei UI",
+        ["YuGothic"] = "Yu Gothic",
+        ["YuMincho"] = "Yu Mincho",
         ["SegoeUI"] = "Segoe UI",
         ["TrebuchetMS"] = "Trebuchet MS",
         ["CenturyGothic"] = "Century Gothic",
@@ -109,6 +116,9 @@ internal sealed partial class PdfDocumentReader
     private readonly bool _textOnly;
     private readonly bool _ocrLayer;
     private byte[]? _pdfBytes;
+
+    /// <summary>What pictures PdfPig can't decode are cut out of instead of the PDF itself (the slides' PDF without its text).</summary>
+    private Func<byte[]>? _renderSource;
     private int _pictures;
 
     private PdfDocumentReader(string path, string mediaFolder, bool textOnly, bool ocrLayer = false)
@@ -134,6 +144,20 @@ internal sealed partial class PdfDocumentReader
     /// </summary>
     public static HDocument ReadText(string path) => new PdfDocumentReader(path, "", textOnly: true).ReadDocument();
 
+    /// <summary>Plain text extracted from a PDF together with the first emitted paragraph index of each page (-1 if empty).</summary>
+    internal sealed record ExtractedPdfText(string Text, int[] PageStarts, int ParagraphCount);
+
+    /// <summary>
+    /// Like <see cref="ReadText"/> followed by <see cref="PlainText"/>, also recording which paragraph starts each PDF page.
+    /// </summary>
+    public static ExtractedPdfText ReadTextWithPages(string path)
+    {
+        var reader = new PdfDocumentReader(path, "", textOnly: true);
+        var paragraphPages = new Dictionary<HParagraph, int>(ReferenceEqualityComparer.Instance);
+        var document = reader.ReadDocument(paragraphPages, out var pageCount);
+        return PlainTextWithPages(document, paragraphPages, pageCount);
+    }
+
     // ───────────────────────── Model of a page ─────────────────────────
 
     /// <summary>
@@ -141,7 +165,21 @@ internal sealed partial class PdfDocumentReader
     /// <paramref name="DrawnForward"/>: its page draws right-to-left text left to right in reading order (PageWord).
     /// </summary>
     private sealed record TextWord(string Text, double Left, double Right, double Top, double Bottom, double Baseline, double Size, HCharFormat Format, string? Link,
-        bool DrawnForward = false);
+        bool DrawnForward = false)
+    {
+        /// <summary>
+        /// The width that has to fit at the end of a line for the word to start there: all of it, or in Chinese and
+        /// Japanese text, which wraps between any two characters, its first two characters (a punctuation mark may not
+        /// start a line, so one alone moves on with the character before it).
+        /// </summary>
+        public double Start { get; init; } = Right - Left;
+
+        /// <summary>The word of the page this is a piece of, and which: the pieces of one word are joined without a space.</summary>
+        public (int Word, int Index)? Piece { get; init; }
+
+        public bool Continues(TextWord other) =>
+            Piece is { } piece && other.Piece is { } before && piece.Word == before.Word && Math.Abs(piece.Index - before.Index) == 1;
+    }
 
     /// <summary>A text line (or the part of it in one column).</summary>
     private sealed class TextLine(List<TextWord> words, int row = 0)
@@ -233,20 +271,15 @@ internal sealed partial class PdfDocumentReader
 
     // ───────────────────────── Document ─────────────────────────
 
-    private HDocument ReadDocument()
-    {
-        PdfDocument pdf;
-        try
-        {
-            pdf = PdfDocument.Open(_path, new ParsingOptions { UseLenientParsing = true, SkipMissingFonts = true });
-        }
-        catch (PdfDocumentEncryptedException)
-        {
-            throw PasswordProtected();
-        }
+    private HDocument ReadDocument(Dictionary<HParagraph, int>? paragraphPages = null) =>
+        ReadDocument(paragraphPages, out _);
 
-        using (pdf)
+    private HDocument ReadDocument(Dictionary<HParagraph, int>? paragraphPages, out int pageCount)
+    {
+        PdfPreflight.Check(_path, forPdfPig: true);
+        using (var pdf = Open(_path))
         {
+            _pdf = pdf;
             var pages = new List<PageContent>();
             try
             {
@@ -258,11 +291,56 @@ internal sealed partial class PdfDocumentReader
                 throw PasswordProtected();
             }
 
+            pageCount = pages.Count;
             RemoveRepeatedHeadersAndFooters(pages);
             foreach (var page in pages.Where(p => !p.Scanned))
                 page.Items = ReadingOrder(page.Items);
             var title = NullIfBlank(pdf.Information.Title);
-            return Build(pages, title);
+            return Build(pages, title, paragraphPages);
+        }
+    }
+
+    /// <summary>
+    /// Opens <paramref name="path"/> with PdfPig. A file PdfPig can't parse but PDFsharp opens without a password is
+    /// read from a copy of its pages that PDFsharp writes without encryption (#2470: RC4 files that keep the objects
+    /// PdfPig needs first in encrypted object streams, as Aspose.Pdf writes them). The file on disk is never changed.
+    /// </summary>
+    internal static PdfDocument Open(string path)
+    {
+        var options = new ParsingOptions { UseLenientParsing = true, SkipMissingFonts = true };
+        try
+        {
+            return PdfDocument.Open(path, options);
+        }
+        catch (PdfDocumentEncryptedException)
+        {
+            throw PasswordProtected();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (PlainCopy(path) is not { } copy)
+                throw;
+            // The first check saw this file's objects encrypted, so what they hold is checked here.
+            return PdfDocument.Open(PdfPreflight.Checked(copy, forPdfPig: true), options);
+        }
+    }
+
+    /// <summary>The pages of <paramref name="path"/> in a new PDF without encryption, or null when PDFsharp can't open it.</summary>
+    private static byte[]? PlainCopy(string path)
+    {
+        try
+        {
+            using var source = PdfSharpConverter.Open(path, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import);
+            using var copy = new PdfSharp.Pdf.PdfDocument();
+            foreach (var page in source.Pages)
+                copy.AddPage(page);
+            using var stream = new MemoryStream();
+            PdfSharpConverter.SaveDated(copy, stream, closeStream: false);
+            return stream.ToArray();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
         }
     }
 
@@ -276,10 +354,12 @@ internal sealed partial class PdfDocumentReader
     /// </summary>
     public static IReadOnlyList<string> PageTexts(string path, IReadOnlyList<int> pages, CancellationToken cancellationToken = default)
     {
+        PdfPreflight.Check(path, cancellationToken, forPdfPig: true);
         var reader = new PdfDocumentReader(path, "", textOnly: true);
         try
         {
-            using var pdf = PdfDocument.Open(path, new ParsingOptions { UseLenientParsing = true, SkipMissingFonts = true });
+            using var pdf = Open(path);
+            reader._pdf = pdf;
             var texts = new List<string>(pages.Count);
             foreach (var index in pages)
             {
@@ -307,44 +387,14 @@ internal sealed partial class PdfDocumentReader
         // /Rotate and measured from the bottom-left corner of its visible part (the crop box). Page.Width and Height
         // are that part's size, width and height swapped on a page turned by 90°, as PDFium renders it.
         var content = new PageContent(page.Number - 1, page.Width, page.Height);
+        NoteEmbeddedStyles(page);
 
-        var links = page.GetHyperlinks()
-            .Where(h => h.Uri is { } uri && (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)))
-            .Select(h => (h.Bounds, Uri: h.Uri!))
-            .ToList();
-
-        // Text that needs shaping (Arabic, Indic, ...) is read in content-stream order (PdfDocumentReader.ComplexText).
         var pageLetters = Levelled(ContentLetters(page), new PdfPoint(page.Width / 2, page.Height / 2));
-        var pageWords = HasComplexText(pageLetters)
-            ? ComplexWords(pageLetters)
-            : NearestNeighbourWordExtractor.Instance.GetWords(pageLetters.Where(l => l.Value.Length > 0).ToList())
-                .Where(w => w.TextOrientation == TextOrientation.Horizontal && w.Letters.Count > 0)
-                .Select(w => new PageWord(w.Text, w.BoundingBox, w.Letters, w.Letters[0]));
-
-        var words = new List<TextWord>();
-        foreach (var word in pageWords)
-        {
-            if (string.IsNullOrWhiteSpace(word.Text))
-                continue;
-            var letters = word.Letters.Where(l => !string.IsNullOrWhiteSpace(l.Value)).ToList();
-            if (letters.Count == 0)
-                continue;
-            // Invisible text is the OCR layer of a scan: part of the text, not of the page's look (unless OCR was asked for).
-            var invisible = letters.All(l => l.RenderingMode == TextRenderingMode.Neither);
-            if (!_textOnly && !_ocrLayer && invisible)
-                continue;
-            var lead = string.IsNullOrWhiteSpace(word.Lead.Value) ? letters[0] : word.Lead;
-            var box = word.Box;
-            var size = Median(letters.Select(LetterSize));
-            var center = new PdfPoint((box.Left + box.Right) / 2, (box.Top + box.Bottom) / 2);
-            var link = links.FirstOrDefault(l => Inside(l.Bounds, center)).Uri;
-            var format = Format(lead, size);
-            // An OCR layer's font only places the words (Tesseract's GlyphLessFont): the document's own font is used.
-            if (invisible)
-                format = format with { Font = null, Bold = false, Italic = false };
-            words.Add(new TextWord(CleanText(word.Text), box.Left, box.Right, box.Top, box.Bottom,
-                lead.StartBaseLine.Y, Math.Max(1, size), format, link, word.DrawnForward));
-        }
+        List<Rule> rules = [];
+        List<(PdfRectangle Bounds, string Color)> shades = [];
+        if (!_textOnly)
+            (rules, shades) = PageRules(page.Paths);
+        var words = TextWords(pageLetters, Links(page), rules.Where(r => !r.Horizontal).ToList());
 
         if (words.Count == 0)
         {
@@ -357,13 +407,165 @@ internal sealed partial class PdfDocumentReader
         }
 
         // Plain text (TXT, page texts for slides) keeps table cells as paragraphs in reading order.
-        var tables = _textOnly ? [] : RuledTables(page.Paths, words);
+        List<RuledTable> tables = [];
+        if (!_textOnly)
+        {
+            tables = RuledTables(rules, shades, words);
+            var backgrounds = new Lazy<List<PdfRectangle>>(() => Backgrounds(page));
+            DarkenLightText(words, backgrounds);
+            // A cell without a fill is as white as the page (its table lay on a band or a page-wide background).
+            foreach (var cell in tables.SelectMany(t => t.Cells).Where(c => c.Fill is null))
+                DarkenLightText(cell.Words, backgrounds);
+            UnderlineWordsOverRules(words, rules);
+        }
         content.Items = words.Count > 0 ? TextItems(words) : [];
         content.Items.AddRange(tables.Select(t => new Item { Table = t }));
         // A picture in a table cell goes into that cell, the others stay pictures of the page.
         if (!_textOnly)
             content.Items.AddRange(PlacePictures(tables, Pictures(page, content)));
         return content;
+    }
+
+    /// <summary>The page's links to web pages and e-mail addresses, with their boxes.</summary>
+    private static List<(PdfRectangle Bounds, string Uri)> Links(Page page) =>
+        page.GetHyperlinks()
+            .Where(h => h.Uri is { } uri && (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || uri.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)))
+            .Select(h => (h.Bounds, Uri: h.Uri!))
+            .ToList();
+
+    /// <summary>
+    /// The horizontal words of <paramref name="pageLetters"/> with their boxes and formatting, linked where they lie in
+    /// one of <paramref name="links"/>. A word that runs across one of <paramref name="vertical"/> (a table's column
+    /// edge, where the wrapped texts of two cells were joined without a space) is cut in two there, so each side can
+    /// go to the cell it belongs to. Invisible text (an OCR layer) only when the text is read or OCR was asked for.
+    /// </summary>
+    private List<TextWord> TextWords(List<Letter> pageLetters, List<(PdfRectangle Bounds, string Uri)> links, List<Rule> vertical)
+    {
+        // Text that needs shaping (Arabic, Indic, ...) is read in content-stream order (PdfDocumentReader.ComplexText).
+        var pageWords = HasComplexText(pageLetters)
+            ? ComplexWords(pageLetters)
+            : NearestNeighbourWordExtractor.Instance.GetWords(pageLetters.Where(l => l.Value.Length > 0).ToList())
+                .Where(w => w.TextOrientation == TextOrientation.Horizontal && w.Letters.Count > 0)
+                .Select(w => new PageWord(w.Text, w.BoundingBox, w.Letters, w.Letters[0]));
+
+        var words = new List<TextWord>();
+        var source = 0;
+        foreach (var word in pageWords)
+        {
+            // Only words of real characters or no-break spaces are read; a word of plain blanks is dropped.
+            if (word.Text.All(ch => ch != '\u00A0' && char.IsWhiteSpace(ch)))
+                continue;
+            // A no-break space is a width on the page (a form's placeholders line up with them): keep it, so the
+            // line's right edge stays where the PDF puts it; plain spaces and other blanks are dropped.
+            var letters = word.Letters.Where(l => l.Value.Length > 0 && !(l.Value.Length == 1 && char.IsWhiteSpace(l.Value[0]) && l.Value[0] != '\u00A0')).ToList();
+            if (letters.Count == 0)
+                continue;
+            // Invisible text is the OCR layer of a scan: part of the text, not of the page's look (unless OCR was asked for).
+            var invisible = letters.All(l => l.RenderingMode == TextRenderingMode.Neither);
+            if (!_textOnly && !_ocrLayer && invisible)
+                continue;
+
+            void Add(List<Letter> part, string text, bool wholeWord, (int, int)? piece = null)
+            {
+                var lead = wholeWord && !string.IsNullOrWhiteSpace(word.Lead.Value) ? word.Lead : part[0];
+                var box = wholeWord ? word.Box : Bounds(part);
+                var size = Median(part.Select(LetterSize));
+                var center = new PdfPoint((box.Left + box.Right) / 2, (box.Top + box.Bottom) / 2);
+                var link = links.FirstOrDefault(l => Inside(l.Bounds, center)).Uri;
+                var format = Format(lead, size);
+                // An OCR layer's font only places the words (Tesseract's GlyphLessFont): the document's own font is used.
+                if (invisible)
+                    format = format with { Font = null, Bold = false, Italic = false };
+                words.Add(new TextWord(CleanText(text), box.Left, box.Right, box.Top, box.Bottom,
+                    lead.StartBaseLine.Y, Math.Max(1, size), format, link, word.DrawnForward)
+                { Start = StartWidth(part, box), Piece = piece });
+            }
+
+            // A word whose letters differ in colour (a dark label glued to a white entry: CJK text without spaces
+            // is one word to the extractor) is written as several words; the first letter's colour would paint
+            // over the rest, a white entry would come out dark. A word cut by a column edge is split there first.
+            // The word's own text is in reading order; the letters of a split piece are only its own characters.
+            var pieces = 0;
+            foreach (var part in SplitAtRules(letters, vertical))
+            {
+                var runs = ColourRuns(part);
+                if (part == letters && runs.Count == 1)
+                    Add(letters, word.Text, true);
+                else
+                    foreach (var run in runs)
+                        Add(run, string.Concat(run.Select(l => l.Value)), false, (source, pieces++));
+            }
+            source++;
+        }
+        // Nothing but no-break spaces: a page without text (a scan, a drawing).
+        return words.TrueForAll(w => string.IsNullOrWhiteSpace(w.Text)) ? [] : words;
+    }
+
+    /// <summary>
+    /// The pieces of <paramref name="letters"/> between the page's vertical rules: a rule that falls in the gap
+    /// between two letters (a table's column edge, where the wrapped texts of two cells join without a space) cuts
+    /// the word, so each side can go to the cell it belongs to. The gap must be wider than the word's others: letters
+    /// at an even distance are one text that runs on over the rule (#1311) and stays whole. Without a cut,
+    /// <paramref name="letters"/> comes back.
+    /// </summary>
+    internal static List<List<Letter>> SplitAtRules(List<Letter> letters, List<Rule> vertical)
+    {
+        var parts = new List<List<Letter>>();
+        var start = 0;
+        double Gap(int i) => letters[i].BoundingBox.Left - letters[i - 1].BoundingBox.Right;
+        var usual = vertical.Count > 0 && letters.Count > 2 ? Math.Max(0, Median(Enumerable.Range(1, letters.Count - 1).Select(Gap))) : 0;
+        for (var i = 1; i < letters.Count; i++)
+        {
+            var (prev, letter) = (letters[i - 1], letters[i]);
+            var cut = Gap(i) > usual + 1 && vertical.Any(v => v.Position > prev.BoundingBox.Right + 0.5
+                                        && v.Position < letter.BoundingBox.Left - 0.5
+                                        && v.Start < prev.BoundingBox.Top && v.End > prev.BoundingBox.Bottom);
+            if (!cut)
+                continue;
+            parts.Add(letters[start..i]);
+            start = i;
+        }
+        if (start == 0)
+            return [letters];
+        parts.Add(letters[start..]);
+        return parts;
+    }
+
+    /// <summary>
+    /// The runs of consecutive letters of <paramref name="letters"/> that share a colour. Most words are one run
+    /// (of the same <see cref="IColor"/> instance), which costs nothing.
+    /// </summary>
+    internal static List<List<Letter>> ColourRuns(List<Letter> letters)
+    {
+        var runs = new List<List<Letter>> { new() };
+        runs[0].Add(letters[0]);
+        var color = Color(letters[0].Color);
+        for (var i = 1; i < letters.Count; i++)
+        {
+            var letter = letters[i];
+            var next = ReferenceEquals(letter.Color, letters[i - 1].Color) ? color : Color(letter.Color);
+            if (next == color)
+                runs[^1].Add(letter);
+            else
+            {
+                runs.Add([letter]);
+                color = next;
+            }
+        }
+        return runs;
+    }
+
+    /// <summary>The box around all of <paramref name="letters"/>.</summary>
+    private static PdfRectangle Bounds(List<Letter> letters)
+    {
+        var box = letters[0].BoundingBox;
+        for (var i = 1; i < letters.Count; i++)
+        {
+            var b = letters[i].BoundingBox;
+            box = new PdfRectangle(Math.Min(box.Left, b.Left), Math.Min(box.Bottom, b.Bottom),
+                Math.Max(box.Right, b.Right), Math.Max(box.Top, b.Top));
+        }
+        return box;
     }
 
     /// <summary>Words → lines → paragraphs, with tabbed rows joined.</summary>
@@ -429,14 +631,89 @@ internal sealed partial class PdfDocumentReader
             letter.FontDetails, letter.RenderingMode, letter.StrokeColor, letter.FillColor, letter.PointSize, letter.TextSequence);
     }
 
+    /// <summary>
+    /// Text too light for the white paper (white, yellow, "#D9D9D9" and lighter: luminance ≥ 0.85) that was drawn
+    /// against a background a text page never writes (<see cref="Backgrounds"/>: a colour band, a picture) would come
+    /// out invisible, so it is written in the automatic colour instead: readable and editable, though the band is lost
+    /// as it is for every page. Light text with nothing behind it (a placeholder for a stamp or a signature, say) was
+    /// drawn not to be seen and stays invisible, as in the PDF. Runs after
+    /// <see cref="RuledTables"/>, so words in a shaded cell keep their colour (the fill is written with them).
+    /// </summary>
+    private static void DarkenLightText(List<TextWord> words, Lazy<List<PdfRectangle>> backgrounds)
+    {
+        for (var i = 0; i < words.Count; i++)
+        {
+            var word = words[i];
+            if (word.Format.Color is { } color && Luminance(color) >= LightText && OnBackground(word))
+                words[i] = word with { Format = word.Format with { Color = null } };
+        }
+
+        bool OnBackground(TextWord word)
+        {
+            var center = new PdfPoint((word.Left + word.Right) / 2, (word.Top + word.Bottom) / 2);
+            return backgrounds.Value.Any(b => Inside(b, center));
+        }
+    }
+
+    /// <summary>Text (and shapes) this bright can't be seen on white paper.</summary>
+    private const double LightText = 0.85;
+
+    /// <summary>
+    /// The words a thin horizontal rule runs right under are underlined when the rule starts and ends with them (a
+    /// signature line under a placeholder): it is their underline. A longer one is a line of the page, such as the one
+    /// under a running head. The words of tables are already taken out.
+    /// </summary>
+    private static void UnderlineWordsOverRules(List<TextWord> words, List<Rule> rules)
+    {
+        foreach (var rule in rules)
+        {
+            if (!rule.Horizontal || rule.Thickness > 4)
+                continue;
+            // The words that sit on the rule: from a descender's depth below it to a little above it.
+            var over = Enumerable.Range(0, words.Count).Where(i => words[i] is var word
+                && word.Bottom - rule.Position > -0.3 * word.Size && word.Bottom - rule.Position < 0.5 * word.Size
+                && word.Baseline > rule.Position && word.Left >= rule.Start - 2 && word.Right <= rule.End + 2).ToList();
+            if (over.Count == 0)
+                continue;
+            var slack = over.Max(i => words[i].Size);
+            if (over.Min(i => words[i].Left) - rule.Start > slack || rule.End - over.Max(i => words[i].Right) > slack)
+                continue;
+            foreach (var i in over)
+                words[i] = words[i] with { Format = words[i].Format with { Underline = true } };
+        }
+    }
+
+    /// <summary>The perceived brightness of a "#RRGGBB" colour, 0 (black) to 1 (white); 0 for colours without RGB.</summary>
+    private static double Luminance(string color)
+    {
+        if (color.Length != 7 || color[0] != '#')
+            return 0;
+        try
+        {
+            return (0.299 * Convert.ToInt32(color[1..3], 16)
+                  + 0.587 * Convert.ToInt32(color[3..5], 16)
+                  + 0.114 * Convert.ToInt32(color[5..7], 16)) / 255;
+        }
+        catch (FormatException)
+        {
+            return 0;
+        }
+    }
+
     // ───────────────────────── Text formatting ─────────────────────────
 
-    private static HCharFormat Format(Letter letter, double size)
+    private HCharFormat Format(Letter letter, double size)
     {
         var name = letter.FontName ?? letter.FontDetails?.Name ?? "";
         var bold = letter.FontDetails?.IsBold == true || letter.RenderingMode == TextRenderingMode.FillThenStroke
                    || Regex.IsMatch(name, "Bold|Black|Heavy|Semibold|SemiBold|Demi", RegexOptions.CultureInvariant);
         var italic = letter.FontDetails?.IsItalic == true || Regex.IsMatch(name, "Italic|Oblique", RegexOptions.CultureInvariant);
+        // The embedded font is the plain one, whatever it is called (issue #1311).
+        if (_embeddedStyles.GetValueOrDefault(name) is { } style)
+        {
+            bold &= style.Bold || letter.RenderingMode == TextRenderingMode.FillThenStroke;
+            italic &= style.Italic || IsSlanted(letter);
+        }
         return new HCharFormat(
             Bold: bold,
             Italic: italic,
@@ -510,6 +787,18 @@ internal sealed partial class PdfDocumentReader
     }
 
     /// <summary>The blocks of Alphabetic and Arabic Presentation Forms, without the noncharacters in them.</summary>
+    /// <summary><see cref="TextWord.Start"/> of a word made of <paramref name="letters"/>, left to right.</summary>
+    private static double StartWidth(List<Letter> letters, PdfRectangle box)
+    {
+        var han = 0;
+        foreach (var letter in letters)
+        {
+            if (letter.Value.Length > 0 && IsCjk(letter.Value[0]) && ++han == 2)
+                return Math.Clamp(letter.GlyphRectangle.Right - box.Left, 0, box.Right - box.Left);
+        }
+        return box.Right - box.Left;
+    }
+
     private static bool IsPresentationForm(char ch) => ch is >= 'ﬀ' and <= 'ﬆ' or >= 'יִ' and <= '﷏' or >= 'ﷰ' and <= '﷿' or >= 'ﹰ' and <= 'ﻼ';
 
     // ───────────────────────── Pictures ─────────────────────────
@@ -584,7 +873,7 @@ internal sealed partial class PdfDocumentReader
 
     private SKBitmap Render(int pageIndex)
     {
-        _pdfBytes ??= File.ReadAllBytes(_path);
+        _pdfBytes ??= PdfPreflight.Checked(_renderSource?.Invoke() ?? File.ReadAllBytes(_path));
         return Conversion.ToImage(_pdfBytes, pageIndex, null,
             new RenderOptions(Dpi: RenderDpi, WithAnnotations: true, WithFormFill: true, BackgroundColor: SKColors.White));
     }
@@ -691,7 +980,7 @@ internal sealed partial class PdfDocumentReader
 
     // ───────────────────────── Building the document ─────────────────────────
 
-    private HDocument Build(List<PageContent> pages, string? title)
+    private HDocument Build(List<PageContent> pages, string? title, Dictionary<HParagraph, int>? paragraphPages = null)
     {
         var document = new HDocument { Title = title };
         var items = pages.SelectMany(p => p.Items.Where(i => !i.IsPicture && !i.IsTable)).ToList();
@@ -752,6 +1041,15 @@ internal sealed partial class PdfDocumentReader
                 blocks.Insert(first, new HParagraph { MarkFormat = new HCharFormat(Size: 100) });
             if (!newSection && blocks[first] is HParagraph startOfPage)
                 startOfPage.PageBreakBefore = true;
+
+            if (paragraphPages is not null)
+            {
+                for (var i = first; i < blocks.Count; i++)
+                {
+                    if (blocks[i] is HParagraph paragraph)
+                        paragraphPages[paragraph] = page.Index;
+                }
+            }
         }
         if (document.Sections.Count == 0)
         {
@@ -844,14 +1142,15 @@ internal sealed partial class PdfDocumentReader
         return paragraph;
     }
 
-    private static HParagraph TextParagraph(Item item, Item? previous, Dictionary<double, int> headingLevels, double lineRatio)
+    /// <param name="leaders">A table-of-contents entry's dot leader becomes a tab with a dot leader; off, the dots stay text (slides).</param>
+    private static HParagraph TextParagraph(Item item, Item? previous, Dictionary<double, int> headingLevels, double lineRatio, bool leaders = true)
     {
         var size = item.Size;
         var paragraph = new HParagraph();
         var rightToLeft = item.RightToLeft;
         // A table-of-contents entry: title, dot leader and page number on one line. It becomes a left-aligned paragraph
         // (indented like the PDF's level) with a right tab with dot leader at the right edge of the text.
-        var entry = !rightToLeft && item.Lines.Count == 1 && item.Lines[0].LeaderIndex >= 0;
+        var entry = leaders && !rightToLeft && item.Lines.Count == 1 && item.Lines[0].LeaderIndex >= 0;
         if (!entry && headingLevels.TryGetValue(Math.Round(size), out var level) && item.Lines.Count <= 3 && item.Text.Length <= 200)
             paragraph.HeadingLevel = level;
 
@@ -906,7 +1205,7 @@ internal sealed partial class PdfDocumentReader
             LineSpacing: new HLineSpacing(HLineSpacingKind.AtLeast, Hwp(Math.Clamp(pitch, size, size * 3))),
             RightToLeft: rightToLeft ? true : null);
         paragraph.MarkFormat = new HCharFormat(Size: (int)(Math.Round(size * 2) * 50));
-        Runs(item, paragraph.Inlines, rightToLeft);
+        Runs(item, paragraph.Inlines, rightToLeft, leaders);
         return paragraph;
     }
 
@@ -931,7 +1230,7 @@ internal sealed partial class PdfDocumentReader
     /// become spaces (not inside CJK text or after a hyphen), or
     /// line breaks where the line ended early on purpose. Tabs of a tabbed row stay tabs.
     /// </summary>
-    private static void Runs(Item item, List<HInline> output, bool rightToLeft)
+    private static void Runs(Item item, List<HInline> output, bool rightToLeft, bool leaders = true)
     {
         var pieces = new List<(string Text, HCharFormat Format, string? Link)>();
         for (var l = 0; l < item.Lines.Count; l++)
@@ -942,7 +1241,7 @@ internal sealed partial class PdfDocumentReader
                 : rightToLeft ? PartsFromTheRight(line)
                 : (line.Words, line.Tabs);
             // The dot leader of a table-of-contents entry becomes a tab (the paragraph has a right tab with dot leader).
-            var leaderIndex = !rightToLeft && ReferenceEquals(words, line.Words) ? line.LeaderIndex : -1;
+            var leaderIndex = leaders && !rightToLeft && ReferenceEquals(words, line.Words) ? line.LeaderIndex : -1;
             for (var w = 0; w < words.Count; w++)
             {
                 var word = words[w];
@@ -973,7 +1272,7 @@ internal sealed partial class PdfDocumentReader
                     {
                         // Not between two Chinese or Japanese words: an OCR layer (Tesseract's) puts a space after
                         // every word it found, also inside a sentence of Han characters (#691). Korean keeps them.
-                        if (previousText != "\t" && !(IsCjk(previousText[^1]) && IsCjk(text[0])))
+                        if (previousText != "\t" && !(IsCjk(previousText[^1]) && IsCjk(text[0])) && !word.Continues(words[w - 1]))
                             pieces[^1] = (previousText + " ", previousFormat, previousLink);
                     }
                     else if (previousText.EndsWith('-') && previousText.Length > 1 && char.IsLetter(previousText[^2]) && text.Length > 0 && char.IsLower(text[0]))
@@ -1043,7 +1342,7 @@ internal sealed partial class PdfDocumentReader
             return false;
         var em = line.Size;
         var column = item.ContainerRight - item.ContainerLeft;
-        var firstWord = line.First.Right - line.First.Left;
+        var firstWord = line.First.Start;
         if (rightToLeft)
         {
             // Mirrored: right-to-left lines end at the left.
@@ -1223,7 +1522,7 @@ internal sealed partial class PdfDocumentReader
     }
 
     /// <summary>Chinese and Japanese text has no spaces between words (Korean does).</summary>
-    private static bool IsCjk(char ch) => ch is >= '぀' and <= 'ヿ' or >= '㐀' and <= '鿿' or >= '豈' and <= '﫿' or >= '＀' and <= '｠' or >= '　' and <= '〿';
+    internal static bool IsCjk(char ch) => ch is >= '぀' and <= 'ヿ' or >= '㐀' and <= '鿿' or >= '豈' and <= '﫿' or >= '＀' and <= '｠' or >= '　' and <= '〿';
 
     // ───────────────────────── Helpers ─────────────────────────
 
@@ -1241,13 +1540,7 @@ internal sealed partial class PdfDocumentReader
         var sb = new StringBuilder();
         foreach (var paragraph in document.Sections.SelectMany(s => s.Blocks).OfType<HParagraph>())
         {
-            var text = string.Concat(paragraph.Inlines.SelectMany(i => i is HLink link ? link.Content : [i]).Select(i => i switch
-            {
-                HText t => t.Text,
-                HTab => "\t",
-                HLineBreak => "\r\n",
-                _ => "",
-            })).Trim();
+            var text = ParagraphPlainText(paragraph);
             if (text.Length == 0)
                 continue;
             if (sb.Length > 0)
@@ -1255,5 +1548,56 @@ internal sealed partial class PdfDocumentReader
             sb.Append(text);
         }
         return sb.Length == 0 ? "" : sb.Append("\r\n").ToString();
+    }
+
+    private static ExtractedPdfText PlainTextWithPages(HDocument document, Dictionary<HParagraph, int> paragraphPages, int pageCount)
+    {
+        var pageStarts = new int[pageCount];
+        Array.Fill(pageStarts, -1);
+        var sb = new StringBuilder();
+        var paragraphIndex = 0;
+        foreach (var paragraph in document.Sections.SelectMany(s => s.Blocks).OfType<HParagraph>())
+        {
+            var text = ParagraphPlainText(paragraph);
+            if (text.Length == 0)
+                continue;
+            if (paragraphPages.TryGetValue(paragraph, out var page) && page >= 0 && page < pageCount && pageStarts[page] < 0)
+                pageStarts[page] = paragraphIndex;
+            if (sb.Length > 0)
+                sb.Append("\r\n\r\n");
+            sb.Append(text);
+            paragraphIndex += PlainTextParagraphCount(text);
+        }
+        var result = sb.Length == 0 ? "" : sb.Append("\r\n").ToString();
+        return new ExtractedPdfText(result, pageStarts, paragraphIndex);
+    }
+
+    private static string ParagraphPlainText(HParagraph paragraph) =>
+        string.Concat(paragraph.Inlines.SelectMany(i => i is HLink link ? link.Content : [i]).Select(i => i switch
+        {
+            HText t => t.Text,
+            HTab => "\t",
+            HLineBreak => "\r\n",
+            _ => "",
+        })).Trim();
+
+    /// <summary>Counts paragraphs as <see cref="Ebooks.PlainText.ToDocument"/> splits them, in case a PDF glyph carries blank lines.</summary>
+    private static int PlainTextParagraphCount(string text)
+    {
+        var count = 0;
+        var inParagraph = false;
+        foreach (var line in text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            if (line.Trim().Length == 0)
+            {
+                inParagraph = false;
+            }
+            else if (!inParagraph)
+            {
+                count++;
+                inParagraph = true;
+            }
+        }
+        return count;
     }
 }

@@ -12,6 +12,8 @@ public sealed class LinuxPlatformServices : IPlatformServices
     private readonly LinuxDesktopIntegration _integration = new(
         XdgDirectory("XDG_CONFIG_HOME", ".config"), XdgDirectory("XDG_DATA_HOME", ".local/share"));
 
+    // Favnyr is left out: on Linux it can't drag files to other applications (its native drag-out is Windows-only), so
+    // a drag gesture would open the donut but no drag would ever reach it. It gets the file manager action instead.
     private static readonly HashSet<string> FileManagers = new(StringComparer.OrdinalIgnoreCase)
     {
         "thunar", "nautilus", "org.gnome.nautilus", "nemo", "dolphin", "caja", "pcmanfm", "pcmanfm-qt", "xfdesktop", "flea", "flea-gui",
@@ -88,6 +90,7 @@ public sealed class LinuxPlatformServices : IPlatformServices
     public IReadOnlyList<string> GetFileManagerSelection() => throw new NotSupportedException(SelectionShortcutUnavailableReason);
     // X11 only: Wayland doesn't tell other apps which window is in front.
     public bool IsUserBusy() => X11WindowSystem.ActiveWindowIsFullScreen();
+    public PhysicalMemory? ReadPhysicalMemory() => SystemMemory.ReadPhysicalMemory();
     public int SystemDragThreshold => 8;
 
     public bool PrefersReducedMotion

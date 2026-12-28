@@ -4,6 +4,8 @@
 
 using System.Globalization;
 using System.Text;
+using Filee.Core.Conversion;
+using Filee.Engines.Data;
 using Filee.Engines.Ebooks;
 using Filee.Engines.Email;
 using Filee.Engines.Hwp.Hwpx.Docx;
@@ -31,19 +33,21 @@ internal static class DocumentReaders
         ["dotm"] = DocxReader.Read,
         ["txt"] = (path, _) => TextDocument(File.ReadAllBytes(path)),
         ["md"] = (path, _) => MarkdownReader.Read(DecodeText(File.ReadAllBytes(path)), Path.GetDirectoryName(Path.GetFullPath(path))!),
-        ["xlsx"] = (path, _) => SheetDocument.Build(XlsxReader.Read(path)),
-        ["xlsm"] = (path, _) => SheetDocument.Build(XlsxReader.Read(path)),
-        ["xltx"] = (path, _) => SheetDocument.Build(XlsxReader.Read(path)),
+        ["xlsx"] = (path, media) => SheetDocument.Build(XlsxReader.Read(path, media)),
+        ["xlsm"] = (path, media) => SheetDocument.Build(XlsxReader.Read(path, media)),
+        ["xltx"] = (path, media) => SheetDocument.Build(XlsxReader.Read(path, media)),
         ["csv"] = (path, _) => SheetDocument.Build(CsvFormat.Read(path)),
         ["tsv"] = (path, _) => SheetDocument.Build(SpreadsheetConverter.Read(path, "tsv")),
         ["xls"] = (path, _) => SheetDocument.Build(SpreadsheetConverter.Read(path, "xls")),
         ["xlt"] = (path, _) => SheetDocument.Build(SpreadsheetConverter.Read(path, "xlt")),
+        ["xlsb"] = (path, _) => SheetDocument.Build(SpreadsheetConverter.Read(path, "xlsb")),
         ["ods"] = (path, _) => SheetDocument.Build(SpreadsheetConverter.Read(path, "ods")),
         ["pptx"] = PptxReader.Read,
         ["pptm"] = PptxReader.Read,
         ["potx"] = PptxReader.Read,
         ["potm"] = PptxReader.Read,
         ["ppsx"] = PptxReader.Read,
+        ["ppsm"] = PptxReader.Read,
         ["pdf"] = PdfDocumentReader.Read,
         ["ofd"] = OfdReader.Read,
         // HWP comes here as HWPX, converted by rhwp first (the route planner adds that step).
@@ -59,6 +63,7 @@ internal static class DocumentReaders
         ["fb2"] = Fb2Reader.Read,
         ["htmlz"] = ZippedText.ReadHtmlz,
         ["txtz"] = ZippedText.ReadTxtz,
+        ["xml"] = EInvoice.ReadDocument, // electronic invoices only (see Edge); other XML is data
     };
 
     /// <summary>
@@ -91,6 +96,13 @@ internal static class DocumentReaders
     /// structure wins (HWP → HWPX → DOCX rather than HWP → PDF → DOCX), while PDF files themselves still convert.
     /// </summary>
     public const int PdfPenalty = 6;
+
+    /// <summary>
+    /// A writer's edge from a readable format. The one from XML is for electronic invoices, and free: their page wins over
+    /// the table of their lines (XML → CSV) whatever the order of the engines is.
+    /// </summary>
+    public static ConversionEdge Edge(string from, string to, int cost) =>
+        new(from, to, from == "xml" ? 0 : from == "pdf" ? cost + PdfPenalty : cost, Invoice: from == "xml");
 
     /// <summary>Formats that need Pandoc (those without a built-in reader).</summary>
     public static IEnumerable<string> PandocFormats => ThroughPandoc.Keys.Where(f => !BuiltIn.ContainsKey(f));

@@ -21,6 +21,8 @@ namespace Filee.Core.Settings;
 [JsonSerializable(typeof(List<ToolbarProfile>))]
 [JsonSerializable(typeof(PresetBundle))]
 [JsonSerializable(typeof(List<HistoryEntry>))]
+[JsonSerializable(typeof(BatchProgressHeader))]
+[JsonSerializable(typeof(BatchProgressRecord))]
 [JsonSerializable(typeof(CustomTheme))]
 internal sealed partial class FileeJsonContext : JsonSerializerContext;
 
@@ -43,4 +45,11 @@ public sealed class PresetBundle
     public string? Language { get; set; }
     public List<Preset> Presets { get; set; } = [];
     public List<ToolbarProfile> Profiles { get; set; } = [];
+
+    /// <summary>
+    /// The app settings (theme, donut look, shortcuts, language, engine priority, turned-off fields, excluded apps), written
+    /// only when the user ticks them on Export; null, and so left out of the file, in an export of presets and toolbars
+    /// alone. The preset gallery never takes it: its check refuses a file that has it, and sharing a preset never adds it.
+    /// </summary>
+    public BundleSettings? Settings { get; set; }
 }

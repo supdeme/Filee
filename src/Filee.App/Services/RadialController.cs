@@ -14,7 +14,8 @@
 // shows files.
 // After a drop / click the donut becomes a progress ring at the same spot (DonutMenu.Progress.cs):
 //   finished quickly → ✓ pops up in the centre, then the ring fades out;
-//   still running after HandOffAfter, failed, Esc, click elsewhere or a new gesture → the toast takes over.
+//   still running after the time set in Settings → Theme (5 seconds unless changed; never when set to Always), failed,
+//   Esc, click elsewhere or a new gesture → the toast takes over.
 
 using System.ComponentModel;
 using Avalonia;
@@ -24,11 +25,13 @@ using Filee.App.Services.Triggers;
 using Filee.App.ViewModels;
 using Filee.App.Views;
 using Filee.Core.Conversion;
+using Filee.Core.Formats;
 using Filee.Core.Platform;
 using Filee.Core.Presets;
 using Filee.Core.Profiles;
 using Filee.Core.Settings;
 using Filee.Core.Web;
+using Filee.Engines.Media;
 using Microsoft.Extensions.Logging;
 
 namespace Filee.App.Services;
@@ -43,10 +46,15 @@ public sealed class RadialController(
     ILogger<RadialController> log)
 {
     /// <summary>
-    /// How long the ring shows a running job before the toast window takes over. Long enough for a typical office
-    /// document (LibreOffice needs a few seconds), so the user sees it finish where they dropped it.
+    /// How long the ring shows a running job before the toast window takes over: the user's choice in Settings → Theme
+    /// (<see cref="ThemeSettings.ProgressRingSeconds"/>), 5 seconds unless changed. Long enough for a typical office
+    /// document (LibreOffice needs a few seconds), so the user sees it finish where they dropped it. Null for "Always":
+    /// the ring stays until the job ends, and only a failure, Esc, a click elsewhere or a new gesture hand it over.
     /// </summary>
-    private static readonly TimeSpan HandOffAfter = TimeSpan.FromSeconds(5);
+    internal static TimeSpan? HandOffDelay(int progressRingSeconds) =>
+        ThemeSettings.NormalizeProgressRingSeconds(progressRingSeconds) is var seconds and > 0
+            ? TimeSpan.FromSeconds(seconds)
+            : null;
 
     private RadialWindow? _window;
     private bool _visible;
@@ -139,8 +147,13 @@ public sealed class RadialController(
     /// <param name="keepOrder">
     /// The files are merged in the order given (the Home page's queue, which the user sorted), not sorted by name first.
     /// </param>
+    /// <param name="cursorKnown">
+    /// <paramref name="x"/>, <paramref name="y"/> is where the cursor is. False when Filee has not seen the pointer (files
+    /// from a file manager under XWayland), where the point is only a fallback (<see cref="MovesAgainAfterShow"/>).
+    /// </param>
     public void ShowForFiles(int x, int y, IReadOnlyList<string> files, bool forAnotherProcess = false, WebDrop? web = null,
-        bool toClipboard = false, bool keepOrder = false, Action<ConversionJob>? onJob = null, bool backFace = false)
+        bool toClipboard = false, bool keepOrder = false, Action<ConversionJob>? onJob = null, bool backFace = false,
+        bool cursorKnown = true)
     {
         if (web is null)
             files = platform.ResolveShortcuts(files);
@@ -167,7 +180,7 @@ public sealed class RadialController(
         window.DonutControl.AllowContextEdit = true;
         // Set the initial pose before showing the reused window, avoiding a fully-open flash.
         window.DonutControl.PlayOpenAnimation();
-        PlaceAndShow(window, x, y, activate: true);
+        PlaceAndShow(window, x, y, activate: true, cursorKnown);
         WatchFlipKey();
         Opened?.Invoke(this, EventArgs.Empty);
     }
@@ -297,8 +310,10 @@ public sealed class RadialController(
         window.Closing += (_, _) => RestoreNativeWindow();
         window.PropertyChanged += (_, change) =>
         {
-            if (change.Property == RadialWindow.IsVisibleProperty && !change.GetNewValue<bool>())
-                RestoreNativeWindow();
+            if (change.Property != RadialWindow.IsVisibleProperty || change.GetNewValue<bool>())
+                return;
+            RestoreNativeWindow();
+            donut.StopAnimations();
         };
 
         // On native Wayland, hiding an xdg_toplevel surface causes the compositor to destroy its surface,
@@ -446,12 +461,20 @@ public sealed class RadialController(
             return;
         }
 
-        // Merged PDFs, joined clips, slideshows and merged pictures follow the order the user picks.
-        if ((preset.TargetFormat == "pdf" && preset.Pdf.MergeIntoSingle || preset.JoinsIntoOneMedia || preset.JoinsImages) && sources.Count > 1)
+        // Merged PDFs, joined clips, slideshows, merged pictures and stacked GeoTIFF bands follow the order the user picks.
+        if ((preset.TargetFormat == "pdf" && preset.Pdf.MergeIntoSingle || preset.JoinsIntoOneMedia || preset.JoinsImages || preset.StacksBands) && sources.Count > 1)
         {
             KeepKeyboard(); // for the order window
             Close(animate: false);
             _ = MergeInOrderAsync(sources, preset.Clone(), web, _toClipboard, _keepOrder);
+            return;
+        }
+
+        if (!preset.IsGroup && !preset.IsTool && preset.TargetFormat == "iso" && preset.Archive.AskIsoVolumeLabel)
+        {
+            KeepKeyboard();
+            Close(animate: false);
+            _ = AskIsoLabelsThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
             return;
         }
 
@@ -460,8 +483,19 @@ public sealed class RadialController(
         if (AskedPages.Asks(preset) && sources.Any(AskedPages.IsPdf))
         {
             KeepKeyboard(); // for the pages window
+            var near = _window?.Position;
             Close(animate: false);
-            _ = AskPagesThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
+            _ = AskPagesThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near);
+            return;
+        }
+
+        // "Choose the DVD title": a window per DVD-Video disc image dropped on a video or audio preset first, for its title
+        // and tracks; the toast shows the jobs, the donut has closed for the window.
+        if (AskedDvd.Asks(preset) && sources.Any(AskedDvd.IsDiscImage))
+        {
+            KeepKeyboard(); // for the title window
+            Close(animate: false);
+            _ = AskDvdThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
             return;
         }
 
@@ -470,8 +504,9 @@ public sealed class RadialController(
         if (AskedCompression.Asks(preset) && sources.Any(s => AskedCompression.KindOf(preset, s) is not null))
         {
             KeepKeyboard(); // for the compression window
+            var near = _window?.Position;
             Close(animate: false);
-            _ = AskCompressionThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
+            _ = AskCompressionThenConvertAsync(sources, preset, web, _toClipboard, _onJob, near);
             return;
         }
 
@@ -487,6 +522,27 @@ public sealed class RadialController(
             if (rest.Count > 0)
                 conversions.Start(rest, AskedRingtone.Apply(preset, preset.Media.RingtoneStart, preset.Media.RingtoneLength));
             windows.ShowRingtoneWindow(sounds, preset, near);
+            return;
+        }
+
+        // "Adjust each picture before converting" (#1551): "Develop RAW" opens on the camera RAW files, after the save
+        // dialog when that asks too; other files convert with the preset's own settings.
+        if (AsksRaw(preset, web is not null, _toClipboard) && sources.Any(AskedRaw.IsRaw))
+        {
+            KeepKeyboard(); // for the window
+            var near = _window?.Position;
+            Close(animate: false);
+            _ = DevelopRawThenConvertAsync(sources, preset, _toClipboard, _onJob, near);
+            return;
+        }
+
+        // "Clean up PDF" (#2091): cleaning breaks a digital signature, so signed PDFs are asked about first; the toast
+        // shows the job, the donut has closed for the question.
+        if (AskedSignatures.Asks(preset) && sources.Any(AskedPages.IsPdf))
+        {
+            KeepKeyboard(); // for the question
+            Close(animate: false);
+            _ = AskSignaturesThenConvertAsync(sources, preset, web, _toClipboard, _onJob);
             return;
         }
 
@@ -596,14 +652,60 @@ public sealed class RadialController(
     }
 
     /// <summary>
+    /// Choose each input's ISO label before queuing any jobs. Browser inputs are saved first, as for other prompts.
+    /// </summary>
+    private async Task AskIsoLabelsThenConvertAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard,
+        Action<ConversionJob>? onJob)
+    {
+        try
+        {
+            if (web is not null)
+            {
+                var drop = web;
+                web = null;
+                files = await conversions.SaveBrowserFilesAsync(drop, (placeholder, ex) =>
+                    log.LogWarning(ex, "Saving {File} from a browser for {Preset} failed", Path.GetFileName(placeholder), preset.Id));
+            }
+            var runs = new List<(string File, Preset Preset)>();
+            for (var i = 0; i < files.Count; i++)
+            {
+                if (await windows.AskIsoLabelAsync(files[i], preset, i, files.Count) is not { } label)
+                    return;
+                var running = preset.Clone();
+                running.Archive.IsoVolumeLabel = label;
+                running.Archive.AskIsoVolumeLabel = false;
+                runs.Add((files[i], running));
+            }
+            if (runs.Count == 0) return;
+            // Ask once for the whole batch, before starting any of its jobs.
+            if (preset.Output.AskEveryTime)
+            {
+                var running = store.Settings.WithDefaultOutput(preset);
+                if (await windows.AskSaveLocationAsync(files, running, files.Count == 1) is not { } located)
+                    return;
+                foreach (var run in runs) run.Preset.Output = located.Output.Clone();
+            }
+            foreach (var run in runs)
+                if (conversions.Start([run.File], run.Preset, toClipboard: toClipboard) is { } job)
+                    onJob?.Invoke(job.Job);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            log.LogError(ex, "Could not convert with the ISO labels chosen");
+        }
+        finally { web?.Dispose(); }
+    }
+
+    /// <summary>
     /// "Choose pages" (#981): one window per PDF, in the order dropped, each with its own page count, so two PDFs can
     /// give two different chapters. Cancelling any of them starts nothing. PDFs given the same pages convert as one
     /// job; other files dropped with them convert as the preset says. Files from a browser are saved first, as for a
     /// tool: the window counts the pages of the PDF itself.
     /// </summary>
     private async Task AskPagesThenConvertAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard,
-        Action<ConversionJob>? onJob)
+        Action<ConversionJob>? onJob, PixelPoint? near)
     {
+        var fromBrowser = web is not null; // the drop is saved and let go below
         try
         {
             if (web is not null)
@@ -625,7 +727,7 @@ public sealed class RadialController(
                 }
                 chosen.Add((pdfs[i], choice));
                 // The next PDF's window starts with this one's choice of one PDF or how it is split.
-                asked = AskedPages.Apply(preset, preset.Pdf.PageRange, choice.SplitPages, choice.SplitEvery, choice.SplitParts);
+                asked = AskedPages.Apply(preset, preset.Pdf.PageRange, choice.SplitPages, choice.SplitEvery, choice.SplitParts, choice.SplitRanges);
             }
             if (chosen.Count == 0)
                 return;
@@ -636,11 +738,14 @@ public sealed class RadialController(
             if (others.Count > 0)
                 runs.Add((others, preset));
             runs.AddRange(chosen.GroupBy(c => c.Choice).Select(group =>
-                ((IReadOnlyList<string>)[.. group.Select(c => c.File)], AskedPages.Apply(preset, group.Key.Range, group.Key.SplitPages, group.Key.SplitEvery, group.Key.SplitParts))));
+                ((IReadOnlyList<string>)[.. group.Select(c => c.File)], AskedPages.Apply(preset, group.Key.Range, group.Key.SplitPages, group.Key.SplitEvery, group.Key.SplitParts,
+                    group.Key.SplitRanges))));
             log.LogInformation("Converting {Count} PDF(s) with preset {Preset} on the pages chosen", pdfs.Count, preset.Id);
             foreach (var (runFiles, runPreset) in runs)
             {
-                if (runPreset.Output.AskEveryTime)
+                if (AsksRaw(runPreset, fromBrowser, toClipboard) && runFiles.Any(AskedRaw.IsRaw))
+                    await DevelopRawThenConvertAsync(runFiles, runPreset, toClipboard, onJob, near);
+                else if (runPreset.Output.AskEveryTime)
                     await AskThenConvertAsync(runFiles, runPreset, toClipboard, null, onJob);
                 else if (conversions.Start(runFiles, runPreset, toClipboard: toClipboard) is { } job)
                     onJob?.Invoke(job.Job);
@@ -657,7 +762,65 @@ public sealed class RadialController(
     }
 
     /// <summary>
-    /// "Choose pages": one PDF, one file per page or the pages per file or parts, as chosen last
+    /// "Choose the DVD title": one window per DVD-Video disc image, in the order dropped. Cancelling any of them starts
+    /// nothing. Each disc converts with its own title and tracks; other files dropped with them, and disc images without
+    /// a DVD-Video title (refused by the conversion with its reason), convert as the preset says. Files from a browser are
+    /// saved first: the window reads the disc itself.
+    /// </summary>
+    private async Task AskDvdThenConvertAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard,
+        Action<ConversionJob>? onJob)
+    {
+        try
+        {
+            if (web is not null)
+            {
+                var drop = web;
+                web = null; // saving it disposes it
+                files = await conversions.SaveBrowserFilesAsync(drop, (placeholder, ex) =>
+                    log.LogWarning(ex, "Saving {File} from a browser for {Preset} failed", Path.GetFileName(placeholder), preset.Id));
+            }
+            files = DvdVideoFolders.Collapse(files);
+            var discs = new List<(string File, IReadOnlyList<DvdVideoIso.Title> Titles)>();
+            foreach (var file in files.Where(AskedDvd.IsDiscImage))
+            {
+                var titles = await Task.Run(() => DvdVideoIso.TitlesOf(file));
+                if (titles.Count > 0)
+                    discs.Add((file, titles));
+            }
+            var runs = new List<(IReadOnlyList<string> Files, Preset Preset)>();
+            for (var i = 0; i < discs.Count; i++)
+            {
+                if (await windows.AskDvdAsync(discs[i].File, discs[i].Titles, preset, i, discs.Count) is not { } choice)
+                {
+                    log.LogInformation("Choosing the DVD title for {Preset} was cancelled; nothing converts", preset.Id);
+                    return;
+                }
+                runs.Add(([discs[i].File], AskedDvd.Apply(preset, choice)));
+            }
+            var others = files.Where(file => discs.All(d => d.File != file)).ToList();
+            if (others.Count > 0)
+                runs.Insert(0, (others, preset));
+            log.LogInformation("Converting {Count} DVD(s) with preset {Preset} on the titles chosen", discs.Count, preset.Id);
+            foreach (var (runFiles, runPreset) in runs)
+            {
+                if (runPreset.Output.AskEveryTime)
+                    await AskThenConvertAsync(runFiles, runPreset, toClipboard, null, onJob);
+                else if (conversions.Start(runFiles, runPreset, toClipboard: toClipboard) is { } job)
+                    onJob?.Invoke(job.Job);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            log.LogError(ex, "Could not convert on the DVD titles chosen");
+        }
+        finally
+        {
+            web?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// "Choose pages": one PDF, one file per page or the pages per file, parts or ranges, as chosen last
     /// (<paramref name="chosen"/>), goes into the preset as saved, so the window starts with it next time (as "Merge
     /// images" keeps its layout). The range is not kept; with one PDF the numbers of the last split stay.
     /// </summary>
@@ -667,11 +830,12 @@ public sealed class RadialController(
             return;
         var pdf = saved.Pdf;
         if (pdf.SplitPages == chosen.SplitPages
-            && (!chosen.SplitPages || (pdf.SplitEvery, pdf.SplitParts) == (chosen.SplitEvery, chosen.SplitParts)))
+            && (!chosen.SplitPages
+                || (pdf.SplitEvery, pdf.SplitParts, pdf.SplitRanges) == (chosen.SplitEvery, chosen.SplitParts, chosen.SplitRanges)))
             return;
         pdf.SplitPages = chosen.SplitPages;
         if (chosen.SplitPages)
-            (pdf.SplitEvery, pdf.SplitParts) = (chosen.SplitEvery, chosen.SplitParts);
+            (pdf.SplitEvery, pdf.SplitParts, pdf.SplitRanges) = (chosen.SplitEvery, chosen.SplitParts, chosen.SplitRanges);
         try
         {
             store.SaveLibrary();
@@ -690,8 +854,9 @@ public sealed class RadialController(
     /// first, as for a tool: the estimate reads the files themselves.
     /// </summary>
     private async Task AskCompressionThenConvertAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard,
-        Action<ConversionJob>? onJob)
+        Action<ConversionJob>? onJob, PixelPoint? near)
     {
+        var fromBrowser = web is not null; // the drop is saved and let go below
         try
         {
             if (web is not null)
@@ -723,10 +888,7 @@ public sealed class RadialController(
             }
             log.LogInformation("Converting {Count} file(s) with preset {Preset} at the compression chosen", files.Count, preset.Id);
             foreach (var (runFiles, runPreset) in runs)
-            {
-                if (conversions.Start(runFiles, runPreset, toClipboard: toClipboard) is { } job)
-                    onJob?.Invoke(job.Job);
-            }
+                ConvertOrDevelop(runFiles, runPreset, fromBrowser, toClipboard, onJob, near);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -782,6 +944,55 @@ public sealed class RadialController(
         }
     }
 
+    /// <summary>
+    /// "Clean up PDF" (#2091): the signed PDFs among the files are asked about once, for all of them. Yes cleans them
+    /// too, signatures removed, for this conversion only; no leaves them out and cleans the rest. Files from a browser
+    /// are saved first, as for a tool: the question reads the files themselves. "Ask every time" asks where to save
+    /// after it.
+    /// </summary>
+    private async Task AskSignaturesThenConvertAsync(IReadOnlyList<string> files, Preset preset, WebDrop? web, bool toClipboard,
+        Action<ConversionJob>? onJob)
+    {
+        try
+        {
+            if (web is not null)
+            {
+                var drop = web;
+                web = null; // saving it disposes it
+                files = await conversions.SaveBrowserFilesAsync(drop, (placeholder, ex) =>
+                    log.LogWarning(ex, "Saving {File} from a browser for {Preset} failed", Path.GetFileName(placeholder), preset.Id));
+            }
+            var signed = await windows.SignedPdfsAsync(files);
+            if (signed.Count > 0)
+            {
+                if (await windows.AskRemoveSignaturesAsync(signed))
+                    preset = AskedSignatures.Agreed(preset);
+                else
+                {
+                    log.LogInformation("Removing the signatures of {Count} PDF(s) was declined; they aren't cleaned", signed.Count);
+                    files = [.. files.Where(file => !signed.Contains(file))];
+                }
+            }
+            if (files.Count == 0)
+                return;
+            if (preset.Output.AskEveryTime)
+            {
+                await AskThenConvertAsync(files, preset, toClipboard, null, onJob);
+                return;
+            }
+            if (conversions.Start(files, preset, toClipboard: toClipboard) is { } job)
+                onJob?.Invoke(job.Job);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            log.LogError(ex, "Could not ask about signed PDFs");
+        }
+        finally
+        {
+            web?.Dispose();
+        }
+    }
+
     private async Task AskThenConvertAsync(IReadOnlyList<string> sources, Preset preset, bool toClipboard, WebDrop? web = null,
         Action<ConversionJob>? onJob = null)
     {
@@ -799,6 +1010,63 @@ public sealed class RadialController(
         }
     }
 
+    /// <summary>
+    /// "Adjust each picture before converting" (#1551): with "Ask every time" where to save, the save dialog comes
+    /// first, once for the whole drop, as after "Choose the compression" (cancelling it starts nothing); then the files
+    /// convert as <see cref="ConvertOrDevelop"/> says.
+    /// </summary>
+    private async Task DevelopRawThenConvertAsync(IReadOnlyList<string> files, Preset preset, bool toClipboard,
+        Action<ConversionJob>? onJob, PixelPoint? near)
+    {
+        try
+        {
+            if (preset.Output.AskEveryTime)
+            {
+                var running = store.Settings.WithDefaultOutput(preset);
+                if (await windows.AskSaveLocationAsync(files, running, AskedLocation.MakesOneResult(running, files.Count)) is not { } located)
+                {
+                    log.LogInformation("Choosing where to save for {Preset} was cancelled; nothing converts", preset.Id);
+                    return;
+                }
+                preset = located;
+            }
+            ConvertOrDevelop(files, preset, false, toClipboard, onJob, near);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            log.LogError(ex, "Could not open Develop RAW");
+        }
+    }
+
+    /// <summary>
+    /// "Develop RAW" opens for the drop: not for files from a browser, nor for results that go on the clipboard, where
+    /// each picture saved on its own would replace the last; those convert with the preset's settings.
+    /// </summary>
+    private static bool AsksRaw(Preset preset, bool fromBrowser, bool toClipboard) =>
+        AskedRaw.Asks(preset) && !fromBrowser && !toClipboard;
+
+    /// <summary>
+    /// Starts <paramref name="files"/> with <paramref name="preset"/>. When it adjusts each picture
+    /// (<see cref="AsksRaw"/>), its camera RAW files open "Develop RAW" instead, each converting when it is saved
+    /// there, and the others start at once. Every job, the RAWs' too, is told to <paramref name="onJob"/>.
+    /// </summary>
+    private void ConvertOrDevelop(IReadOnlyList<string> files, Preset preset, bool fromBrowser, bool toClipboard,
+        Action<ConversionJob>? onJob, PixelPoint? near)
+    {
+        void Start(IReadOnlyList<string> run, Preset with)
+        {
+            if (conversions.Start(run, with, toClipboard: toClipboard) is { } job)
+                onJob?.Invoke(job.Job);
+        }
+        var raws = AsksRaw(preset, fromBrowser, toClipboard) ? files.Where(AskedRaw.IsRaw).ToList() : [];
+        var rest = files.Where(file => !raws.Contains(file)).ToList();
+        if (rest.Count > 0)
+            Start(rest, preset);
+        // On the donut's screen (where it was before it closed for the asks), as the tools open.
+        if (raws.Count > 0)
+            windows.ShowRawDevelopWindow(raws, preset, (file, with) => Start([file], with), near);
+    }
+
     /// <summary>A tool (crop, clip) on files from a browser: they are saved first, then it opens on them.</summary>
     private async Task ShowToolForBrowserFilesAsync(WebDrop web, Filee.Core.Presets.Preset preset, PixelPoint? near)
     {
@@ -809,10 +1077,13 @@ public sealed class RadialController(
     }
 
     /// <summary>
-    /// Keeps folders for direct folder actions and combined archives; other presets convert only the files beside them.
+    /// Keeps folders for direct folder actions and combined archives; other presets convert only the files beside them,
+    /// and a DVD in the drive (the disc's root, #1606) as its VIDEO_TS.IFO, like a DVD folder's index dropped.
     /// </summary>
     internal static IReadOnlyList<string> SourcesFor(Preset preset, IReadOnlyList<string> files) =>
-        preset.PacksIntoOneArchive || BuiltInData.AcceptsFolders(preset) ? files : [.. files.Where(path => !Directory.Exists(path))];
+        preset.PacksIntoOneArchive || BuiltInData.AcceptsFolders(preset)
+            ? files
+            : [.. files.Select(path => Directory.Exists(path) ? DvdVideoFolders.DiscIfo(path) : path).OfType<string>()];
 
     // ───────── Progress ring ─────────
 
@@ -827,11 +1098,13 @@ public sealed class RadialController(
         donut.BeginProgress();
         donut.SetProgress(job.Progress / 100);
         job.PropertyChanged += OnProgressJobChanged;
+        if (HandOffDelay(store.Settings.Theme.ProgressRingSeconds) is not { } handOffAfter)
+            return;   // Always: no timer, the ring stays until the job ends
         _handOffTimer = DispatcherTimer.RunOnce(() =>
         {
             if (_progressJob == job && job.IsRunning)
                 HandOffToToast();
-        }, HandOffAfter);
+        }, handOffAfter);
     }
 
     private void OnProgressJobChanged(object? sender, PropertyChangedEventArgs e)
@@ -989,7 +1262,15 @@ public sealed class RadialController(
             Math.Clamp(position.Y, a.Y, Math.Max(a.Y, a.Bottom - sidePx)));
     }
 
-    private void PlaceAndShow(RadialWindow window, int x, int y, bool activate)
+    /// <summary>
+    /// Whether the donut is moved to its position again once it is shown, which keeps it on the cursor when showing
+    /// changed the DPI scale. Not on Linux when the cursor's position is unknown: the point is only a fallback there,
+    /// and the placement is left to the compositor (a Hyprland window rule, the KWin script). On Hyprland the move after
+    /// showing took the first donut from the cursor to the top-left corner (#1905).
+    /// </summary>
+    internal static bool MovesAgainAfterShow(bool linux, bool cursorKnown) => cursorKnown || !linux;
+
+    private void PlaceAndShow(RadialWindow window, int x, int y, bool activate, bool cursorKnown = true)
     {
         var cursor = new PixelPoint(x, y);
         var screen = window.Screens.ScreenFromPoint(cursor) ?? window.Screens.Primary;
@@ -1004,7 +1285,8 @@ public sealed class RadialController(
         window.Position = position;
         if (!window.IsVisible)
             window.Show();
-        window.Position = position; // again, in case showing changed the DPI scale
+        if (MovesAgainAfterShow(OperatingSystem.IsLinux(), cursorKnown))
+            window.Position = position; // again, in case showing changed the DPI scale
         // Showing a window that is already marked topmost does not move it in the z-order, and Windows can push it
         // below normal windows while it keeps the mark (after the Photos app opened, for one). Then Explorer stays on
         // top of the donut and the drop never reaches it, so put it back on top every time.

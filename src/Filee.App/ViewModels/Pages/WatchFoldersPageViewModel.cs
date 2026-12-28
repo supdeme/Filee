@@ -10,6 +10,7 @@ using Filee.App.Services;
 using Filee.Core.Formats;
 using Filee.Core.History;
 using Filee.Core.Localization;
+using Filee.Core.Platform;
 using Filee.Core.Presets;
 using Filee.Core.Settings;
 using Filee.Core.Watching;
@@ -29,7 +30,7 @@ public sealed partial class WatchFoldersPageViewModel : ObservableObject, IDispo
         _service = service;
         _loc = loc;
         _conversions = conversions;
-        Presets = store.Presets.Where(p => !p.IsGroup && !p.IsTool).Select(p => new Choice<string>(p.Id, loc.DisplayName(p), FormatLabels.NameOf(loc, p.TargetFormat))).ToList();
+        Presets = store.Presets.Where(p => !p.IsGroup && !p.IsTool && !(p.UsesAi && AiPolicy.DisablesAi)).Select(p => new Choice<string>(p.Id, loc.DisplayName(p), FormatLabels.NameOf(loc, p.TargetFormat))).ToList();
         OriginalsChoices =
         [
             new Choice<AfterConversion>(AfterConversion.Keep, loc["watch.originals_keep"]),
@@ -154,6 +155,7 @@ public sealed partial class WatchFoldersPageViewModel : ObservableObject, IDispo
         if (start.Length == 0 || start.IndexOfAny(['*', '?', '/']) >= 0)
             return [];
         return FormatRegistry.Known
+            .Where(f => f.Readable)
             .SelectMany(format => format.Extensions.Select(extension => (Extension: extension, Format: format)))
             .Where(e => e.Extension.StartsWith(start, StringComparison.OrdinalIgnoreCase) && !e.Extension.Contains('.'))
             .Select(e => new TagSuggestion($"*.{e.Extension}", $"*.{e.Extension}", e.Format.DisplayName))
@@ -208,14 +210,14 @@ public sealed partial class WatchFoldersPageViewModel : ObservableObject, IDispo
     });
 
     /// <summary>What the rule's folder converted lately, from the history.</summary>
-    internal WatchResults ResultsOf(WatchRule rule) => WatchResults.Of(_store.History, rule.Id);
+    internal WatchResults ResultsOf(WatchRule rule) => WatchResults.Of(_store.HistorySnapshot(), rule.Id);
 
     /// <summary>Converts the folder's failed files again, each with the preset its job ran with.</summary>
     internal void RetryFailures(WatchRule rule, IEnumerable<WatchFailure> failures)
     {
         if (_conversions is null)
             return;
-        foreach (var group in failures.Where(f => f.Preset is not null).GroupBy(f => f.Preset!))
+        foreach (var group in failures.Where(f => f.Preset is not null && !f.Failure.FailsAgainAsItWas).GroupBy(f => f.Preset!))
             _conversions.Retry(group.Select(f => f.Failure.Source), group.Key, rule.Id);
     }
 
@@ -309,8 +311,9 @@ public sealed partial class WatchRuleViewModel : ObservableObject
     /// <summary>"2 failed": the button that shows the list.</summary>
     public string ResultFailuresLabel => _page.Format("home.failed_files", ResultFailures.Count);
 
-    /// <summary>A failed file is still there and its preset is known.</summary>
-    public bool CanRetryResults => _results.Failures.Any(f => f.Preset is not null && ConversionService.Exists(f.Failure.Source));
+    /// <summary>A failed file is still there and its preset is known and can convert it.</summary>
+    public bool CanRetryResults => _results.Failures.Any(f => f.Preset is not null && !f.Failure.FailsAgainAsItWas
+                                                             && ConversionService.Exists(f.Failure.Source));
 
     [RelayCommand]
     private void ToggleResultFailures() => ShowResultFailures = !ShowResultFailures;

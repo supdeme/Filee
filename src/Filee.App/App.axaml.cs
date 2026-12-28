@@ -8,9 +8,11 @@ using Avalonia.Threading;
 using Filee.App.Controls;
 using Filee.App.Services;
 using Filee.App.Services.Triggers;
+using Filee.App.Views;
 using Filee.Core.Conversion;
 using Filee.Core.Localization;
 using Filee.Core.Platform;
+using Filee.Core.Presets;
 using Filee.Core.Settings;
 using Filee.Core.Web;
 using Filee.Engines.Infrastructure;
@@ -33,6 +35,7 @@ public partial class App : Application
         AvaloniaXamlLoader.Load(this);
         SingleSelectionGuard.Register();
         ClickAwayFocus.Register();
+        CommandWClose.Register();
     }
 
     public override async void OnFrameworkInitializationCompleted()
@@ -76,6 +79,19 @@ public partial class App : Application
         var store = AppHost.Get<UserDataStore>();
         if (Program.PreloadedStore is null)
             store.Load();
+        // Watermark logos (#2093) are read from this data folder's copies. Copies no preset or history entry names (a
+        // logo replaced, a preset deleted) are removed now, before anything converts: a conversion running when a
+        // logo was replaced still read the old one. Only the app removes them, so an unsaved choice in its preset
+        // editor is never taken from under it by a command-line run.
+        store.UseWatermarkLogos();
+        try
+        {
+            store.RemoveUnusedWatermarkLogos();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log.LogWarning(ex, "Could not tidy the watermark logos; unused ones stay until the next start");
+        }
         // Before anything downloads: the proxy from Settings, read for each request so a change there applies at once.
         ProxySetting.Use(() => store.Settings.Proxy);
         if (!string.IsNullOrWhiteSpace(store.Settings.Proxy))
@@ -88,6 +104,8 @@ public partial class App : Application
 
         var loc = AppHost.Get<LocalizationService>();
         loc.Attach(this);
+        if (AppHost.Get<SystemIntegrationService>().SyncFromSystem(store.Settings))
+            store.SaveSettings();
         ApplySettings(store.Settings);
         // Window zoom: set once here, not with the other settings, since the zoom saves itself (UiZoom) without
         // raising SettingsChanged.
@@ -132,14 +150,40 @@ public partial class App : Application
                 if (e.Gesture is { Clipboard: true })
                 {
                     if (platform.SupportsClipboard)
-                        ShowForClipboard(radial, platform, e.X, e.Y, OpensBack(e), log);
+                    {
+                        if (e.Gesture.OpensClean)
+                            CleanClipboard(platform, store, e.X, e.Y, log);
+                        else
+                            ShowForClipboard(radial, platform, e.X, e.Y, OpensBack(e), log);
+                    }
                     return;
                 }
-                var files = OperatingSystem.IsMacOS()
-                    ? await Task.Run(platform.GetFileManagerSelection) : platform.GetFileManagerSelection();
-                if (files.Count > 0 && !store.Settings.Paused)
+                // A file manager whose selection can't be read copies it instead, where the shortcut is set to (#2504).
+                var copy = e.Gesture is { Kind: TriggerKind.KeyChord, CopySelection: true } && platform.SupportsCopySelection
+                    ? await platform.CopyFileManagerSelectionAsync(e.KeyCode, triggers.ExpectSentCopy) : null;
+                var files = copy?.Files ?? (OperatingSystem.IsMacOS()
+                    ? await Task.Run(platform.GetFileManagerSelection) : platform.GetFileManagerSelection());
+                if (copy is not null)
+                {
+                    log.LogInformation("The selection shortcut copied from {Process}: {Outcome}, {Count} file(s){Detail}{Restored}",
+                        copy.Process, copy.Outcome, copy.Files.Count, copy.Detail.Length > 0 ? $" ({copy.Detail})" : "",
+                        copy.Restored switch
+                        {
+                            false => "; the clipboard was not put back",
+                            null => "; watching for a late copy",
+                            _ => "",
+                        });
+                    if (copy.Late is { } late)
+                        _ = LogLateCopyAsync(late, copy.Process, log);
+                }
+                // How many selected items Explorer gave and how many were files, without paths (#2432).
+                else if (platform.DescribeLastSelection() is { Length: > 0 } read)
+                    log.LogInformation("The selection shortcut: {Read}", read);
+                if (files.Count > 0 && !store.Settings.Paused && e.Gesture is { OpensClean: true })
+                    AppHost.Get<WindowService>().ShowCleanWindow(files, CleanToolOf(store), new PixelPoint(e.X, e.Y));
+                else if (files.Count > 0 && !store.Settings.Paused)
                     radial.ShowForFiles(e.X, e.Y, files, backFace: OpensBack(e));
-                else if (files.Count == 0 && Throttle.TryEnter("empty-selection", out var held))
+                else if (copy is null && files.Count == 0 && Throttle.TryEnter("empty-selection", out var held))
                     log.LogInformation("The selection shortcut found no selected files in {Window}{Elevation}{Held}",
                         platform.DescribeForegroundWindow() is { Length: > 0 } window ? window : "the foreground window",
                         Program.Elevation.ShellCannotReachFilee ? " (Filee runs as administrator and can't read Explorer)" : "",
@@ -211,14 +255,20 @@ public partial class App : Application
         AppHost.Get<TrayService>().Create(this);
         AppHost.Get<WindowService>().EnsureToast();
         AppHost.Get<ConversionService>().FeedbackDue += (_, _) => AppHost.Get<WindowService>().ShowFeedbackNotice();
+        AppHost.Get<ConversionService>().AskArchivePassword = AppHost.Get<WindowService>().AskArchivePasswordAsync;
         AppHost.Get<WatchFolderService>().Start();
         // Originals of files from a browser that a crash kept from being deleted ("Save only the converted file").
         _ = Task.Run(() => Filee.Core.Web.WebDrop.DeleteStale(Filee.Core.Web.WebDrop.DefaultWorkRoot, TimeSpan.FromDays(1)));
         // Likewise the work folders of conversions that never got to clean up after themselves.
         _ = Task.Run(() => JobQueue.DeleteStaleWorkFolders(JobQueue.DefaultWorkRoot, TimeSpan.FromDays(1)));
-        // Leftover update workspaces from cancelled or failed in-app updates (Linux only).
-        if (OperatingSystem.IsLinux())
+        // Clean up portable backups and workspaces, or stale workspaces for installed copies.
+        if (OperatingSystem.IsLinux() && PortableMode.IsEnabled)
+            _ = Task.Run(() => UpdateService.CleanupPortableUpdateArtifacts(
+                AppContext.BaseDirectory, UpdateService.GetDefaultWorkspaceBaseDirectory(), log));
+        else if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
             _ = Task.Run(() => UpdateService.DeleteStaleWorkspaces());
+        else if (OperatingSystem.IsWindows())
+            _ = Task.Run(() => UpdateService.CleanupPortableUpdateArtifacts(log: log));
         // Once LibreOffice is installed: prepare its profiles while the user isn't converting yet.
         AppHost.Get<EngineDownloadService>().WarmUpInBackground(TimeSpan.FromSeconds(10));
 
@@ -273,6 +323,59 @@ public partial class App : Application
 
     /// <summary>The gesture is set to open the donut on its back face.</summary>
     private static bool OpensBack(GestureEventArgs e) => e.Gesture is { Face: DonutFace.Back };
+
+    /// <summary>Says in the log what became of a copy that came after the shortcut had given up on it.</summary>
+    private static async Task LogLateCopyAsync(Task<LateCopy> late, string process, ILogger log)
+    {
+        var message = await late switch
+        {
+            LateCopy.PutBack => "A late copy from {Process} came: the clipboard was put back",
+            LateCopy.Left => "The clipboard changed late and isn't known to be {Process}'s copy: left as it is",
+            LateCopy.Failed => "A late copy from {Process}: the clipboard could not be put back",
+            _ => null,
+        };
+        if (message is not null)
+            log.LogInformation(message, process);
+    }
+
+    /// <summary>The "Clean" tool as saved in the library, or the built-in one.</summary>
+    internal static Preset CleanToolOf(UserDataStore store) =>
+        store.FindPreset(BuiltInData.CleanId) is { IsCleanTool: true } saved ? saved : BuiltInData.CleanPresets().Single();
+
+    /// <summary>
+    /// A Clean shortcut with the clipboard: the files on it, else its picture (a screenshot), open in Clean; the cleaned
+    /// copies go back on the clipboard. A screenshot is kept in a work folder of its own (only this user can open it,
+    /// named like a job's, so the sweep after a crash takes it) while it is cleaned and deleted once the window is closed
+    /// and its conversions have ended; its cleaned copy is saved where pictures from a browser go.
+    /// </summary>
+    private static void CleanClipboard(IPlatformServices platform, UserDataStore store, int x, int y, ILogger log)
+    {
+        ClipboardContent? content;
+        try
+        {
+            content = platform.ReadClipboard();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            log.LogWarning(ex, "Could not read the clipboard");
+            return;
+        }
+        var windows = AppHost.Get<WindowService>();
+        if (content is { Files.Count: > 0 })
+        {
+            windows.ShowCleanWindow(content.Files, CleanToolOf(store), new PixelPoint(x, y), toClipboard: true);
+            return;
+        }
+        if (content?.Picture is not { Length: > 0 } picture)
+            return;
+        var folder = Path.Combine(JobQueue.DefaultWorkRoot, Guid.NewGuid().ToString("N")[..10]);
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, $"Screenshot {DateTime.Now:yyyy-MM-dd HH.mm.ss}.{content.PictureExtension ?? "png"}");
+        File.WriteAllBytes(path, picture);
+        log.LogInformation("The Clean shortcut opens a {Extension} picture of {Bytes} bytes from the clipboard", content.PictureExtension, picture.Length);
+        windows.ShowCleanWindow([path], CleanToolOf(store), new PixelPoint(x, y), toClipboard: true,
+            outputFolder: AppHost.Get<ConversionService>().BrowserDropOptions().Folder, deleteWhenDone: folder);
+    }
 
     /// <summary>
     /// Opens the donut for the files on the clipboard, else for its picture (a screenshot), which is saved when it
@@ -375,13 +478,13 @@ public partial class App : Application
                     },
                     skip: () =>
                     {
-                        UpdateNoticeRules.Skip(store.Settings, version, updates.Level);
+                        UpdateNoticeRules.Skip(store.Settings, version);
                         store.SaveSettings();
                     });
             });
         };
         updates.UpdateFailed += async (_, _) => await AppHost.Get<WindowService>().ShowUpdateFailedAsync();
-        // The last run's update failed after Filee closed (Linux): the installer rolled back and started this copy.
+        // The last run's archive update failed after Filee closed: the installer rolled back and started this copy.
         if (updates.CheckPendingFailure(store.Directory))
             Dispatcher.UIThread.Post(async () => await AppHost.Get<WindowService>().ShowUpdateRolledBackAsync(updates.LastFailureLogPath));
         updates.StartPeriodicChecks(() => store.Settings.CheckForUpdates, TimeSpan.FromSeconds(20));
@@ -425,6 +528,7 @@ public partial class App : Application
         var ownCopiesChanged = !EngineEnvironment.OwnCopies.OrderBy(p => p.Key).SequenceEqual(settings.EngineOwnCopies.OrderBy(p => p.Key));
         if (ownCopiesChanged)
             EngineEnvironment.OwnCopies = new Dictionary<string, string>(settings.EngineOwnCopies);
+        EngineEnvironment.WhisperExtraArguments = settings.WhisperExtraArguments;
         var routesChanged = EngineEnvironment.LibreOfficeForSlides != settings.LibreOfficeForSlides
                             || EngineEnvironment.LibreOfficeForHwp != settings.LibreOfficeForHwp
                             || EngineEnvironment.LibreOfficeForDocuments != settings.LibreOfficeForDocuments
@@ -433,6 +537,11 @@ public partial class App : Application
         EngineEnvironment.LibreOfficeForHwp = settings.LibreOfficeForHwp;
         EngineEnvironment.LibreOfficeForDocuments = settings.LibreOfficeForDocuments;
         EngineEnvironment.LibreOfficeForSheets = settings.LibreOfficeForSheets;
+        var aiServerChanged = Filee.Engines.Translation.AiServer.Kind != settings.AiServer
+                              || Filee.Engines.Translation.AiServer.OpenAiUrl != settings.OpenAiServerUrl;
+        Filee.Engines.Translation.AiServer.Kind = settings.AiServer;
+        Filee.Engines.Translation.AiServer.OpenAiUrl = settings.OpenAiServerUrl;
+        Filee.Engines.Translation.AiServer.AnswerTimeout = settings.AiServerTimeout;
 
         var loc = AppHost.Get<LocalizationService>();
         if (loc.NeedsUpdate(settings.Language))
@@ -441,11 +550,21 @@ public partial class App : Application
         var custom = CustomTheme.Load(AppHost.Get<UserDataStore>().Directory, AppHost.Get<ILogger<App>>());
         AppHost.Get<ThemeService>().Apply(settings.Theme, loc.Language, custom);
         AppHost.Get<TriggerService>().Apply(settings);
+        AppHost.Get<ImageMemoryGate>().ManualLimit = AppSettings.NormalizeImageParallelism(settings.ImageParallelism);
         AppHost.Get<ConverterCatalog>().Priority = settings.EnginePriority;
         if (ownCopiesChanged || routesChanged)
         {
             AppHost.Get<ConverterCatalog>().Refresh();
             AppHost.Get<EngineDownloadService>().RefreshStatus();
+        }
+        if (aiServerChanged)
+        {
+            // The translator's status is cached: ask the server now chosen, then show its answer.
+            _ = Task.Run(() =>
+            {
+                Filee.Engines.Translation.TranslatorConverter.PerformCheck();
+                Dispatcher.UIThread.Post(() => AppHost.Get<ConverterCatalog>().Refresh());
+            });
         }
         AppHost.Get<SystemIntegrationService>().Apply(settings);
     }
@@ -473,7 +592,11 @@ public partial class App : Application
             var added = _launches.Arrived(options.ConvertFiles);
             if (added.Count == 0)
                 return;
+            // "Convert with Filee" right after "Clean with Filee" (or the other way round): each opens its own files.
+            if (_pendingConvertFiles.Count > 0 && _pendingClean != options.Clean)
+                OpenPendingFiles();
             _pendingConvertFiles.AddRange(added);
+            _pendingClean = options.Clean;
             _convertDebounce?.Dispose();
             _convertDebounce = DispatcherTimer.RunOnce(OpenPendingFiles, TimeSpan.FromMilliseconds(350));
             return;
@@ -523,18 +646,31 @@ public partial class App : Application
         store.SaveSettings();
     }
 
+    /// <summary>The files collected from later launches came from "Clean with Filee".</summary>
+    private bool _pendingClean;
+
     private void OpenPendingFiles()
     {
         var files = _pendingConvertFiles.Distinct(FileSystemPaths.Comparer).ToList();
         _pendingConvertFiles.Clear();
+        if (_pendingClean)
+        {
+            // "Clean with Filee": the files open in Clean, not in the donut.
+            _pendingClean = false;
+            var cursor = AppHost.Get<TriggerService>().LastCursor;
+            AppHost.Get<WindowService>().ShowCleanWindow(files, CleanToolOf(AppHost.Get<UserDataStore>()), new PixelPoint(cursor.X, cursor.Y));
+            return;
+        }
         var radial = AppHost.Get<RadialController>();
         // A launch that came after a longer gap belongs with the ones the open donut has: replacing them lost those files.
         if (radial.TryAddFiles(files))
             return;
         var (x, y) = AppHost.Get<TriggerService>().LastCursor;
-        if (x == 0 && y == 0 && AppHost.Get<WindowService>().Main is { } main)
+        // (0,0): Filee hasn't seen the pointer, as under XWayland with files from a native Wayland file manager.
+        var cursorKnown = (x, y) != (0, 0);
+        if (!cursorKnown && AppHost.Get<WindowService>().Main is { } main)
             (x, y) = (main.Position.X + 200, main.Position.Y + 200);
-        radial.ShowForFiles(x, y, files, forAnotherProcess: true);
+        radial.ShowForFiles(x, y, files, forAnotherProcess: true, cursorKnown: cursorKnown);
     }
 
     /// <summary>The selection a launch for one file may be part of. Only Windows' menu entry starts one process per file.</summary>

@@ -19,4 +19,9 @@
   <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Filee.Engines.Tests\GraphicsBuilders.cs" Link="GraphicsBuilders.cs" />
+    <Compile Include="..\Filee.Engines.Tests\TestLogoFolder.cs" Link="TestLogoFolder.cs" />
+  </ItemGroup>
 </Project>

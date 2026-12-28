@@ -16,6 +16,13 @@ internal sealed partial class PdfDocumentReader
         "^([•◦▪▫●○■□‣⁃∙·\\-–—*]|\\(?\\d{1,3}[.)]|\\(?[a-zA-Z][.)]|[ivxIVX]{1,4}[.)]|[①-⑳]|[가-하][.)])$",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+    /// <summary>The same for a number with Chinese or Japanese text right behind it, which is one word with it ("1.委托方").</summary>
+    private static readonly Regex HanListStart = new(
+        "^(\\(?\\d{1,2}[.)]|\\d{1,2}、|（\\d{1,2}）|[一二三四五六七八九十]{1,3}、|[①-⑳])[\\u3040-\\u30FF\\u3400-\\u9FFF“《【]",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static bool StartsList(TextWord word) => ListStart.IsMatch(word.Text) || HanListStart.IsMatch(word.Text);
+
     /// <summary>
     /// A word that holds the dot leader of a table-of-contents entry: "Title.........12" is one word for PdfPig. The
     /// title before the dots and the page number after them are optional.
@@ -78,10 +85,18 @@ internal sealed partial class PdfDocumentReader
         }
         var space = gaps.Count > 0 ? Math.Max(0.5, Median(gaps.Where(g => g > 0))) : 3;
 
+        var parts = rows.ConvertAll(FormParts);
         var lines = new List<TextLine>();
         for (var r = 0; r < rows.Count; r++)
         {
             var row = rows[r];
+            if (parts[r].Count >= 2)
+            {
+                var tabbed = new TextLine(row, r);
+                tabbed.Tabs.AddRange(parts[r]);
+                lines.Add(tabbed);
+                continue;
+            }
             var current = new List<TextWord> { row[0] };
             for (var i = 1; i < row.Count; i++)
             {
@@ -97,6 +112,33 @@ internal sealed partial class PdfDocumentReader
             lines.Add(new TextLine(current, r));
         }
         return lines;
+    }
+
+    /// <summary>
+    /// Where the parts of a row of a Chinese or Japanese form start (the first left out): the words after a gap wider
+    /// than 1.5 em. Such text has no spaces, so the gaps between a form's labels and values are most of its page's gaps
+    /// and pass for spaces; two rows of fields then became one paragraph (issue #1311). The row's first word is read
+    /// for any Han character: a label with its number glued on ("保险单号：E0000000000") is one word whose last
+    /// character is a digit, but it is a form row all the same. Two wide gaps on a Han row are enough — justified Han
+    /// text stretches its letters far less than 1.5 em — and a row on its own gets its tabs too (a lone "保险单号：…
+    /// 申报单编号：… 申报日期：…" under the title of a form).
+    /// </summary>
+    private static List<int> FormParts(List<TextWord> row)
+    {
+        var parts = new List<int>();
+        for (var i = 1; i < row.Count; i++)
+        {
+            if (row[i].Left - row[i - 1].Right > 1.5 * Math.Min(row[i].Size, row[i - 1].Size))
+                parts.Add(i);
+        }
+        return parts.Count >= 2 && row[0].Text.Any(IsCjk) && !SpacedOut() ? parts : [];
+
+        // A title set wide ("合　同　书"): every part is one character.
+        bool SpacedOut() => Enumerable.Range(0, parts.Count + 1).All(p =>
+        {
+            var (start, end) = (p == 0 ? 0 : parts[p - 1], p == parts.Count ? row.Count : parts[p]);
+            return end - start == 1 && row[start].Text.Length == 1;
+        });
     }
 
     /// <summary>
@@ -262,10 +304,10 @@ internal sealed partial class PdfDocumentReader
     {
         var last = item.Lines[^1];
         var em = line.Size;
-        if (ListStart.IsMatch(line.First.Text))
+        if (StartsList(line.First))
             return true;
-        var listItem = ListStart.IsMatch(item.Lines[0].First.Text) || item.Lines[0].Tabs.Count > 0;
-        var firstWord = line.First.Right - line.First.Left;
+        var listItem = StartsList(item.Lines[0].First) || item.Lines[0].Tabs.Count > 0;
+        var firstWord = line.First.Start;
         if (line.RightToLeft && last.RightToLeft)
         {
             // The same, mirrored: right-to-left lines start at the right.

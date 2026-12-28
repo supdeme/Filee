@@ -3,12 +3,13 @@
 
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Filee.Core.Platform;
 
 namespace Filee.Engines.Infrastructure;
 
 /// <summary>One download from engines.json.</summary>
 /// <param name="Kind">
-/// Archive format: zip, tar.gz, tar.xz, dmg, msi, oxt, conda or nsis.
+/// Archive format: zip, tar.gz, tar.xz, dmg, appimage, msi, oxt, conda or nsis.
 /// </param>
 /// <param name="Size">Download size in bytes.</param>
 public sealed record EngineComponent(string Id, string Version, string Url, string Sha256, long Size, string Kind);
@@ -44,8 +45,12 @@ public static class EngineDownloads
 
     /// <summary>
     /// Packages offered in Settings → Engines and on first run. rhwp and 7-Zip are not listed: they are small and bundled.
+    /// The AI engines aren't offered while the administrator policy turns AI off (<see cref="AiPolicy"/>).
     /// </summary>
-    public static IReadOnlyList<EnginePackage> Packages { get; } = PackagesFor(RuntimeInformation.ProcessArchitecture);
+    public static IReadOnlyList<EnginePackage> Packages =>
+        AiPolicy.DisablesAi ? [.. AllPackages.Where(p => !AiPolicy.PackageIds.Contains(p.Id))] : AllPackages;
+
+    private static readonly IReadOnlyList<EnginePackage> AllPackages = PackagesFor(RuntimeInformation.ProcessArchitecture);
 
     /// <summary>
     /// <see cref="Packages"/> for a build of <paramref name="architecture"/> on this operating system: the ARM64 Setup
@@ -62,9 +67,13 @@ public static class EngineDownloads
         // WeasyPrint's own Windows build (Python, Pango and HarfBuzz in one folder). Linux and macOS follow once
         // WeasyPrint publishes a self-contained build for them (#1403); until then they keep their routes.
         .. (OperatingSystem.IsWindows() ? [new EnginePackage("weasyprint", ["weasyprint"], 65_000_000, ["weasyprint"])] : Array.Empty<EnginePackage>()),
+        new("mayo", OperatingSystem.IsWindows() || OperatingSystem.IsLinux() ? ["mayo"] : [],
+            OperatingSystem.IsLinux() ? 143_000_000 : 115_000_000, ["mayo"]),
         new("tesseract", ["tesseract"], 168_000_000, ["tesseract"]),
         new("upscayl-bin", OperatingSystem.IsWindows() && architecture != Architecture.Arm64 ? ["upscayl-bin", "vcruntime", "vcomp14"] : OperatingSystem.IsWindows() ? [] : ["upscayl-bin"], 8_600_000, ["upscaler"]),
-        .. (OperatingSystem.IsWindows() ? [new EnginePackage("whisper", ["whisper", "whisper-model"], 156_880_105, ["whisper"])] : Array.Empty<EnginePackage>()),
+        // Linux and macOS have no download yet (#1629): the user's own copy is used, a folder picked with
+        // "Use my copy…" that holds whisper-cli and a ggml-*.bin model (see UnavailableReason).
+        new("whisper", ["whisper", "whisper-model"], 156_880_105, ["whisper"]),
         // The Metadata tool reads with it and its conversions write with it (Filee.Engines.Metadata).
         new("exiftool", ["exiftool"], 30_000_000, ["exiftool"]),
     ];
@@ -112,6 +121,11 @@ public static class EngineDownloads
     {
         if (CanDownload(package))
             return null;
+        if (package.Id == "mayo")
+        {
+            var program = OperatingSystem.IsWindows() ? "mayo-conv.exe" : "mayo-conv";
+            return $"Filee has no Mayo download for this system. In Settings → Engines, choose “Use my copy…” and select the program {program}.";
+        }
         if (OperatingSystem.IsMacOS())
             return package.Id switch
             {
@@ -120,6 +134,7 @@ public static class EngineDownloads
                 "tesseract" => "Install Tesseract with Homebrew (brew install tesseract), then check again or select its bin folder.",
                 "exiftool" => "Install ExifTool with Homebrew (brew install exiftool), then check again or select its folder.",
                 "calibre" => "The calibre Filee downloads needs macOS 14 or later. Install calibre 7.26 from calibre-ebook.com and select its .app folder.",
+                "whisper" => "Install whisper.cpp (brew install whisper-cpp), put whisper-cli and a ggml-*.bin model (e.g. ggml-base.bin) in one folder, and select that folder.",
                 _ => $"No Filee download is available for {RuntimeIdentifier}. Install {package.Id} for this Mac and select its program or .app folder.",
             };
         if (OperatingSystem.IsLinux())
@@ -128,6 +143,7 @@ public static class EngineDownloads
                 "libreoffice" => "Install LibreOffice using your distribution's package manager (Ubuntu/Debian: sudo apt install libreoffice), then check again. HWP import through LibreOffice also needs Java and the H2Orestart extension.",
                 "ghostscript" => "Install Ghostscript using your distribution's package manager (Ubuntu/Debian: sudo apt install ghostscript), then check again.",
                 "tesseract" => "Install Tesseract using your distribution's package manager (Ubuntu/Debian: sudo apt install tesseract-ocr), then check again.",
+                "whisper" => "Install or build whisper.cpp, put whisper-cli and a ggml-*.bin model (e.g. ggml-base.bin) in one folder, and select that folder.",
                 _ => $"No Filee download is available for {RuntimeIdentifier}. Install {package.Id} using your distribution's package manager and select its program folder.",
             };
         return $"No Filee download is available for {RuntimeIdentifier}. Select a compatible installed copy.";
@@ -144,7 +160,7 @@ public static class EngineDownloads
     /// e-mails become PDFs, so it is the user's choice (#1403).
     /// </summary>
     public static bool IsSuggested(EnginePackage package) =>
-        CanDownload(package) && DownloadSize(package) < SuggestLimit && package.Id is not ("ghostscript" or "tesseract" or "upscayl-bin" or "weasyprint");
+        CanDownload(package) && DownloadSize(package) < SuggestLimit && package.Id is not ("ghostscript" or "tesseract" or "upscayl-bin" or "weasyprint" or "mayo");
 
     /// <param name="macOSVersion">The running macOS; downloads whose minimumMacOS is newer are left out. Null keeps all.</param>
     public static IReadOnlyDictionary<string, EngineComponent> ComponentsForRuntime(string runtimeIdentifier, Version? macOSVersion = null)

@@ -225,10 +225,13 @@ public sealed partial class RadialViewModel(UserDataStore store, ILocalizer loc,
         _checked = true;
 
         // A Shapefile selected with its .dbf, .shx, ... picks the donut of the .shp, not the one for unknown files, and
-        // counts as one file.
-        var folders = files.Where(Directory.Exists).ToHashSet(Filee.Core.Platform.FileSystemPaths.Comparer);
-        var mainFiles = CompanionFiles.WithoutCompanions(files.Where(p => !folders.Contains(p)).ToList()).ToHashSet(Filee.Core.Platform.FileSystemPaths.Comparer);
-        var counted = files.Where(p => folders.Contains(p) || mainFiles.Contains(p)).ToList();
+        // counts as one file. A DVD in the drive (the disc's root, #1606) is shown as its VIDEO_TS.IFO, whose video and
+        // sound slices convert it (RadialController.SourcesFor).
+        var seen = files.Select(p => Directory.Exists(p) && DvdVideoFolders.DiscIfo(p) is { } ifo ? ifo : p).ToList();
+        var folders = seen.Where(Directory.Exists).ToHashSet(Filee.Core.Platform.FileSystemPaths.Comparer);
+        var mainFiles = DvdVideoFolders.Collapse(CompanionFiles.WithoutCompanions(seen.Where(p => !folders.Contains(p)).ToList()))
+            .ToHashSet(Filee.Core.Platform.FileSystemPaths.Comparer);
+        var counted = seen.Where(p => folders.Contains(p) || mainFiles.Contains(p)).ToList();
         _singleInput = counted.Count == 1;
         var foldersOnly = counted.Count > 0 && counted.All(folders.Contains);
         var profile = (foldersOnly ? store.Profiles.FirstOrDefault(p => p.Id == "folders") : null)
@@ -446,7 +449,7 @@ public sealed partial class RadialViewModel(UserDataStore store, ILocalizer loc,
         var presets = presetIds
             .Select(store.FindPreset)
             .OfType<Preset>()
-            .Where(p => FormatFields.IsShown(p.TargetFormat, off))
+            .Where(p => FormatFields.IsShown(p, off))
             .ToList();
 
         var subPresets = presets
@@ -460,7 +463,7 @@ public sealed partial class RadialViewModel(UserDataStore store, ILocalizer loc,
         for (var i = presets.Count - 1; i >= 0; i--)
         {
             var children = subPresets[i];
-            subPresets[i] = children.Where(p => FormatFields.IsShown(p.TargetFormat, off)).ToList();
+            subPresets[i] = children.Where(p => FormatFields.IsShown(p, off)).ToList();
             if (presets[i].IsGroup && children.Count > 0 && subPresets[i].Count == 0)
             {
                 presets.RemoveAt(i);

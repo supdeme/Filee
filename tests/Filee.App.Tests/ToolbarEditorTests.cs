@@ -788,6 +788,22 @@ public class PresetAvailabilityTests
     }
 
     [AvaloniaFact]
+    public void Shift_dates_is_usable_with_a_photo_among_the_files()
+    {
+        // The window lists the others with why they are left as they are (#2094); ExifTool is the window's to offer.
+        using var f = new Fixture();
+        var shift = f.Preset(BuiltInData.ShiftDatesId);
+
+        Assert.Null(f.Availability.Check(shift, [Fixture.Format("jpg")]));
+        Assert.Null(f.Availability.Check(shift, [Fixture.Format("mp4"), Fixture.Format("heic")]));
+        Assert.Equal(f.Loc["error.images_only"], f.Availability.Check(shift, [Fixture.Format("mp4")]));
+        Assert.Equal(f.Loc["error.images_only"], f.Availability.Check(shift, [Fixture.Format("pdf")]));
+        // Only pictures of kinds ExifTool doesn't write would all be left as they are: the tool isn't offered for them.
+        Assert.Equal(f.Loc["error.unsupported_source"], f.Availability.Check(shift, [Fixture.Format("bmp"), Fixture.Format("ico")]));
+        Assert.Null(f.Availability.Check(shift, [Fixture.Format("bmp"), Fixture.Format("jpg")]));
+    }
+
+    [AvaloniaFact]
     public void The_palette_session_matches_check_and_sorts_the_reasons()
     {
         using var f = new Fixture();
@@ -1169,6 +1185,123 @@ public class PresetAvailabilityTests
         Assert.True(f.Built.StatusCalls >= 1);
         Assert.Null(vm.Palette.Single(c => c.PresetId == "test-jpg").Reason);
         Assert.True(vm.Palette.Single(c => c.PresetId == "test-mp4").IsDimmed);
+    }
+
+    private sealed class FakeWbkOpener() : FakeConverter("word-backup", ("wbk", "docx"), ("wbk", "doc")), IEnvelopeOpener
+    {
+        public bool Opens(string format) => format == "wbk";
+        public string InnerFormat(string path, string format) => throw new NotSupportedException("No content preflight.");
+    }
+
+    [AvaloniaFact]
+    public void Word_backup_envelope_keeps_four_hop_png_direct_only_xlsx_and_translate_available()
+    {
+        using var f = new Fixture();
+        var converters = new IConverter[]
+        {
+            new FakeWbkOpener(),
+            new FakeConverter("hwpx-writer", ("docx", "hwpx")),
+            new FakeConverter("rhwp", ("hwpx", "pdf")),
+            new FakeConverter("pdfium", ("pdf", "png")),
+            new FakeConverter("document-tables", [new ConversionEdge("docx", "xlsx", DirectOnly: true)]),
+            new FakeConverter("translator", [new ConversionEdge("docx", "docx", Translate: true)]),
+            new FakeConverter("libreoffice", ("doc", "odt")) { Available = false },
+        };
+        var catalog = new ConverterCatalog(converters);
+        var packages = EngineDownloads.Packages.Where(p => p.Id == "libreoffice")
+            .Select(p => new EnginePackageState(p, f.Loc) { Status = EnginePackageStatus.NotInstalled }).ToList();
+        var availability = new PresetAvailability(catalog, f.Loc, packages);
+        var wbk = new[] { FormatRegistry.Get("wbk") };
+
+        Assert.Null(availability.Check(new Preset { Id = "to-png", TargetFormat = "png" }, wbk));
+        Assert.Null(availability.Check(new Preset { Id = "to-xlsx", TargetFormat = "xlsx" }, wbk));
+        Assert.Null(availability.Check(new Preset
+        {
+            Id = "translate",
+            TargetFormat = BuiltInData.SameAsSource,
+            Translate = { Enabled = true },
+        }, wbk));
+        Assert.NotNull(availability.Check(new Preset { Id = "to-mp4", TargetFormat = "mp4" }, wbk));
+        Assert.Contains("LibreOffice", availability.Check(new Preset { Id = "to-odt", TargetFormat = "odt" }, wbk));
+    }
+
+    private sealed class FakeBakOpener() : FakeConverter("backup", ("bak", "docx"), ("bak", "doc"), ("bak", "png")), IEnvelopeOpener
+    {
+        public bool Opens(string format) => format == "bak";
+        public string InnerFormat(string path, string format) => throw new NotSupportedException("No content preflight.");
+    }
+
+    [AvaloniaFact]
+    public void Generic_backup_envelope_keeps_four_hop_direct_only_and_translate_available()
+    {
+        using var f = new Fixture();
+        var converters = new IConverter[]
+        {
+            new FakeBakOpener(),
+            new FakeConverter("hwpx-writer", ("docx", "hwpx")),
+            new FakeConverter("rhwp", ("hwpx", "pdf")),
+            new FakeConverter("pdfium", ("pdf", "tiff")),
+            new FakeConverter("document-tables", [new ConversionEdge("docx", "xlsx", DirectOnly: true)]),
+            new FakeConverter("translator", [new ConversionEdge("docx", "docx", Translate: true)]),
+            new FakeConverter("libreoffice", ("doc", "odt")) { Available = false },
+        };
+        var catalog = new ConverterCatalog(converters);
+        var packages = EngineDownloads.Packages.Where(p => p.Id == "libreoffice")
+            .Select(p => new EnginePackageState(p, f.Loc) { Status = EnginePackageStatus.NotInstalled }).ToList();
+        var availability = new PresetAvailability(catalog, f.Loc, packages);
+        var bak = new[] { FormatRegistry.Get("bak") };
+
+        Assert.Null(availability.Check(new Preset { Id = "to-tiff", TargetFormat = "tiff" }, bak));
+        Assert.Null(availability.Check(new Preset { Id = "to-xlsx", TargetFormat = "xlsx" }, bak));
+        Assert.Null(availability.Check(new Preset
+        {
+            Id = "translate",
+            TargetFormat = BuiltInData.SameAsSource,
+            Translate = { Enabled = true },
+        }, bak));
+        Assert.NotNull(availability.Check(new Preset { Id = "to-mp4", TargetFormat = "mp4" }, bak));
+        Assert.Contains("LibreOffice", availability.Check(new Preset { Id = "to-odt", TargetFormat = "odt" }, bak));
+    }
+
+    private sealed class FakeM3u8Opener() : FakeConverter("hls", ("m3u8", "ts"), ("m3u8", "mp4")), IEnvelopeOpener
+    {
+        public bool Opens(string format) => format == "m3u8";
+        public string InnerFormat(string path, string format) => throw new NotSupportedException("No content preflight.");
+    }
+
+    [AvaloniaFact]
+    public void Hls_playlist_envelope_makes_video_targets_available_through_ts_and_mp4()
+    {
+        using var f = new Fixture();
+        var m3u8 = new[] { FormatRegistry.Get("m3u8") };
+        var presets = BuiltInData.CreatePresets().ToDictionary(p => p.Id);
+
+        // With FFmpeg and Whisper installed, video donut targets are usable; Clip tool and Merge videos stay unusable.
+        var installed = new ConverterCatalog([
+            new FakeM3u8Opener(),
+            new FakeConverter("ffmpeg", ("ts", "mp4"), ("ts", "mkv"), ("ts", "mp3"), ("mp4", "mkv"), ("mp4", "mp3")),
+            new FakeConverter("whisper", [new ConversionEdge("ts", "srt", Caption: true), new ConversionEdge("mp4", "srt", Caption: true)]),
+        ]);
+        var availInstalled = new PresetAvailability(installed, f.Loc, []);
+        Assert.Null(availInstalled.Check(presets["to-mp4"], m3u8));
+        Assert.Null(availInstalled.Check(presets["to-mkv"], m3u8));
+        Assert.Null(availInstalled.Check(presets["to-mp3"], m3u8));
+        Assert.Null(availInstalled.Check(presets["caption-video"], m3u8));
+        Assert.NotNull(availInstalled.Check(presets["tool-clip"], m3u8));
+        Assert.NotNull(availInstalled.Check(presets["merge-videos"], m3u8));
+
+        // Without FFmpeg installed, MKV and MP3 ask for FFmpeg, while MP4 stays usable (fMP4 joins without FFmpeg).
+        var noFfmpeg = new ConverterCatalog([
+            new FakeM3u8Opener(),
+            new FakeConverter("ffmpeg", ("ts", "mp4"), ("ts", "mkv"), ("ts", "mp3"), ("mp4", "mkv"), ("mp4", "mp3")) { Available = false },
+        ]);
+        var packages = EngineDownloads.Packages.Where(p => p.Id == "ffmpeg")
+            .Select(p => new EnginePackageState(p, f.Loc) { Status = EnginePackageStatus.NotInstalled }).ToList();
+        var availNoFfmpeg = new PresetAvailability(noFfmpeg, f.Loc, packages);
+        Assert.Null(availNoFfmpeg.Check(presets["to-mp4"], m3u8));
+        Assert.Contains("FFmpeg", availNoFfmpeg.Check(presets["to-mkv"], m3u8));
+        Assert.Contains("FFmpeg", availNoFfmpeg.Check(presets["to-mp3"], m3u8));
+        Assert.NotNull(availNoFfmpeg.Check(presets["merge-videos"], m3u8));
     }
 }
 

@@ -19,6 +19,7 @@ public sealed class UserDataStore
 {
     private readonly ILogger _log;
     private readonly object _saveLock = new();
+    private int _batchHistoryGeneration;
 
     public UserDataStore(string directory, ILogger<UserDataStore>? log = null)
     {
@@ -62,10 +63,81 @@ public sealed class UserDataStore
     /// <summary>Raised after a history entry was added or changed, or the history cleared.</summary>
     public event EventHandler? HistoryChanged;
 
+    /// <summary>
+    /// The folder in the data folder that keeps the copies of watermark logos (<see cref="WatermarkLogos"/>).
+    /// </summary>
+    public const string WatermarkFolderName = "watermarks";
+
+    /// <summary>Where this data folder keeps the copies of watermark logos.</summary>
+    public string WatermarkFolder => Path.Combine(Directory, WatermarkFolderName);
+
+    /// <summary>
+    /// Makes this data folder's copies the watermark logos every conversion of this process reads
+    /// (<see cref="WatermarkLogos.Folder"/>): the app and the command line, each at its start.
+    /// </summary>
+    public void UseWatermarkLogos() => WatermarkLogos.Folder = WatermarkFolder;
+
+    /// <summary>
+    /// Removes the copies of watermark logos no preset and no history entry uses (a logo replaced, a preset deleted)
+    /// and that nothing used in the last 30 days (<see cref="WatermarkLogos.RemoveUnused"/>). Run once at start, before
+    /// any conversion: a conversion started before a logo was replaced still reads the old one. Nothing is removed when
+    /// the presets or the history couldn't be read: read as the defaults they name no copy, and restored they would
+    /// name ones gone.
+    /// </summary>
+    public void RemoveUnusedWatermarkLogos()
+    {
+        if (_unreadable.Contains(PresetsPath) || _unreadable.Contains(HistoryPath))
+            return;
+        WatermarkLogos.RemoveUnused(WatermarkFolder, Presets.Concat(History.Select(entry => entry.Preset).OfType<Preset>())
+            .Select(preset => preset.Image.Watermark?.Logo));
+    }
+
+    /// <summary>
+    /// The files <see cref="Load"/> found but couldn't read (kept as <c>.broken</c>; the defaults used instead).
+    /// </summary>
+    private readonly HashSet<string> _unreadable = [];
+
     private string SettingsPath => Path.Combine(Directory, "settings.json");
     private string PresetsPath => Path.Combine(Directory, "presets.json");
     private string ProfilesPath => Path.Combine(Directory, "profiles.json");
     private string HistoryPath => Path.Combine(Directory, "history.json");
+
+    /// <summary>Starts a recovery journal beside history.json, only while recent conversions are enabled.</summary>
+    public BatchProgressJournal? StartBatchProgress(Preset preset, IReadOnlyList<BatchProgressSource> sources)
+        => StartBatchProgress(preset, sources, default, null);
+
+    internal BatchProgressJournal? StartBatchProgress(Preset preset, IReadOnlyList<BatchProgressSource> sources,
+        DateTime createdAt, string? presetDisplayName)
+    {
+        lock (_saveLock)
+            return BatchProgressJournal.Start(Directory, preset, sources, BatchHistoryAllowed(), createdAt, presetDisplayName);
+    }
+
+    internal BatchProgressJournal? ReopenBatchProgress(Guid id, out SavedBatchProgress? saved)
+    {
+        lock (_saveLock)
+            return BatchProgressJournal.Reopen(BatchProgressPath(id), BatchHistoryAllowed(), out saved);
+    }
+
+    internal string BatchProgressPath(Guid id) => Path.Combine(Directory, $"batch-progress-{id:N}.journal");
+
+    internal IEnumerable<Guid> BatchProgressIds()
+    {
+        if (!System.IO.Directory.Exists(Directory))
+            yield break;
+        foreach (var path in System.IO.Directory.EnumerateFiles(Directory, "batch-progress-*.journal"))
+        {
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (Guid.TryParseExact(name["batch-progress-".Length..], "N", out var id))
+                yield return id;
+        }
+    }
+
+    private Func<bool> BatchHistoryAllowed()
+    {
+        var generation = _batchHistoryGeneration;
+        return () => Settings.KeepHistory && Volatile.Read(ref _batchHistoryGeneration) == generation;
+    }
 
     /// <summary>Loads everything from disk, falling back to defaults for missing or corrupt files.</summary>
     public void Load()
@@ -103,6 +175,11 @@ public sealed class UserDataStore
     {
         if (PortableMode.IsEnabled)
             PortableMode.DisableIntegration(Settings);
+        if (!Settings.KeepHistory)
+        {
+            lock (_saveLock)
+                ClearBatchProgress();
+        }
         Write(SettingsPath, Settings, FileeJsonContext.Default.AppSettings);
         SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
@@ -126,12 +203,37 @@ public sealed class UserDataStore
     public void SaveDonutLook() => Write(SettingsPath, Settings, FileeJsonContext.Default.AppSettings);
 
     /// <summary>
+    /// Keeps a choice that only its own window reads (the export of marked frames: PDF or PNGs), quietly as
+    /// <see cref="SaveUiScale"/>: nothing else re-applies the settings for it.
+    /// </summary>
+    public void SaveQuietly() => Write(SettingsPath, Settings, FileeJsonContext.Default.AppSettings);
+
+    /// <summary>The Annotate tool as saved in the library, or the built-in one when it isn't there.</summary>
+    public Preset AnnotateTool() => FindPreset(BuiltInData.AnnotateId) is { IsAnnotateTool: true } saved ? saved : BuiltInData.AnnotatePresets().Single();
+
+    /// <summary>
+    /// The Annotate tool with the app-wide output settings applied (<see cref="AppSettings.WithDefaultOutput"/>), as a
+    /// save with it runs: where its copies are written.
+    /// </summary>
+    public Preset AnnotateToolAsSaved() => Settings.WithDefaultOutput(AnnotateTool());
+
+    /// <summary>
     /// Remembers where the main window was (<see cref="AppSettings.MainWindow"/>), quietly as <see cref="SaveUiScale"/>:
     /// nothing else depends on it.
     /// </summary>
     public void SaveMainWindow(WindowBounds bounds)
     {
         Settings.MainWindow = bounds;
+        Write(SettingsPath, Settings, FileeJsonContext.Default.AppSettings);
+    }
+
+    /// <summary>
+    /// Remembers where the Metadata window was (<see cref="AppSettings.MetadataWindow"/>), quietly as
+    /// <see cref="SaveUiScale"/>: nothing else depends on it.
+    /// </summary>
+    public void SaveMetadataWindow(WindowBounds bounds)
+    {
+        Settings.MetadataWindow = bounds;
         Write(SettingsPath, Settings, FileeJsonContext.Default.AppSettings);
     }
 
@@ -151,6 +253,16 @@ public sealed class UserDataStore
         Write(PresetsPath, Presets, FileeJsonContext.Default.ListPreset);
         Write(ProfilesPath, Profiles, FileeJsonContext.Default.ListToolbarProfile);
         LibraryChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// A copy of <see cref="History"/> to walk on another thread: a conversion that finishes adds to the list itself
+    /// while the window lists it.
+    /// </summary>
+    public List<HistoryEntry> HistorySnapshot()
+    {
+        lock (_saveLock)
+            return [.. History];
     }
 
     /// <summary>Records a finished conversion, unless the user turned the history off (<see cref="AppSettings.KeepHistory"/>).</summary>
@@ -184,9 +296,32 @@ public sealed class UserDataStore
     public void ClearHistory()
     {
         lock (_saveLock)
+        {
             History.Clear();
+            ClearBatchProgress();
+        }
         Write(HistoryPath, History, FileeJsonContext.Default.ListHistoryEntry);
         HistoryChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ClearBatchProgress()
+    {
+        Interlocked.Increment(ref _batchHistoryGeneration);
+        try
+        {
+            foreach (var id in BatchProgressIds())
+            {
+                try { File.Delete(BatchProgressPath(id)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _log.LogWarning(ex, "Could not remove batch progress from history");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _log.LogWarning(ex, "Could not list batch progress to clear history");
+        }
     }
 
     /// <summary>
@@ -244,7 +379,7 @@ public sealed class UserDataStore
         var claimed = Profiles.Where(p => p != profile && !p.IsFallback)
             .SelectMany(p => p.Extensions)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        profile.Name = "";
+        profile.Name = builtIn.NameKey is null ? builtIn.Name : "";
         profile.NameKey = builtIn.NameKey;
         profile.Extensions = builtIn.IsFallback ? builtIn.Extensions : builtIn.Extensions.Where(e => !claimed.Contains(e)).ToList();
         profile.PresetIds = builtIn.PresetIds;
@@ -284,28 +419,76 @@ public sealed class UserDataStore
     /// <summary>
     /// Exports presets and profiles to a shareable JSON file, without PDF passwords or paths to one's own pictures.
     /// </summary>
-    public void Export(string path) =>
+    public void Export(string path) => Export(path, BundleParts.Library);
+
+    /// <summary>
+    /// Exports the chosen <paramref name="parts"/> to a JSON file: the presets and toolbars (as above) and/or the app
+    /// settings, only the ones <see cref="BundleSettings"/> lists, never those tied to this PC.
+    /// </summary>
+    public void Export(string path, BundleParts parts)
+    {
+        var library = parts.HasFlag(BundleParts.Library);
         Write(path, new PresetBundle
         {
             SettingsSchema = AppSettings.CurrentSchemaVersion,
-            Presets = [.. Presets.Select(p => p.ForSharing())],
-            Profiles = Profiles,
+            Presets = library ? Presets.Select(p => p.ForSharing()).ToList() : [],
+            Profiles = library ? Profiles : [],
+            Settings = parts.HasFlag(BundleParts.Settings) ? BundleSettings.From(Settings) : null,
         }, FileeJsonContext.Default.PresetBundle);
+    }
 
-    /// <summary>
-    /// Imports presets and profiles from a bundle. Items with an existing id are replaced, new ones added.
-    /// </summary>
-    /// <returns>Number of imported presets + profiles.</returns>
-    public int Import(string path)
+    /// <summary>Reads a bundle file without importing it, to see which parts it has (<see cref="PartsOf"/>).</summary>
+    public static PresetBundle ReadBundle(string path)
     {
         using var stream = File.OpenRead(path);
-        var bundle = JsonSerializer.Deserialize(stream, FileeJsonContext.Default.PresetBundle)
-                     ?? throw new InvalidDataException("Empty preset bundle.");
+        return JsonSerializer.Deserialize(stream, FileeJsonContext.Default.PresetBundle)
+               ?? throw new InvalidDataException("Empty preset bundle.");
+    }
 
+    /// <summary>The parts <paramref name="bundle"/> has: presets or toolbars, and app settings.</summary>
+    public static BundleParts PartsOf(PresetBundle bundle) =>
+        (bundle.Presets is { Count: > 0 } || bundle.Profiles is { Count: > 0 } ? BundleParts.Library : BundleParts.None)
+        | (bundle.Settings is not null ? BundleParts.Settings : BundleParts.None);
+
+    /// <summary>
+    /// Imports the presets and toolbars of a bundle (the app settings it may carry are not read). Items with an
+    /// existing id are replaced, new ones added.
+    /// </summary>
+    /// <returns>Number of imported presets + profiles.</returns>
+    public int Import(string path) => Import(path, BundleParts.Library).Items;
+
+    /// <summary>
+    /// Imports the chosen <paramref name="parts"/> of a bundle. Presets and toolbars: items with an existing id are
+    /// replaced, new ones added. App settings: the theme, donut look, shortcuts, language, engine priority and
+    /// turned-off fields replace the ones here, the excluded apps are added to them.
+    /// </summary>
+    /// <exception cref="SettingsFromNewerFileeException">The settings are from a newer Filee; nothing was changed.</exception>
+    public ImportResult Import(string path, BundleParts parts)
+    {
+        var bundle = ReadBundle(path);
+        var settings = parts.HasFlag(BundleParts.Settings) ? bundle.Settings : null;
+        var settingsSchema = bundle.SettingsSchema ?? AppSettings.CurrentSchemaVersion;
+        // Looked at before anything is changed: settings from a newer Filee may mean what this one can't read.
+        if (settings is not null && settingsSchema > AppSettings.CurrentSchemaVersion)
+            throw new SettingsFromNewerFileeException();
+
+        var items = parts.HasFlag(BundleParts.Library) ? ImportLibrary(bundle) : 0;
+        if (settings is not null)
+        {
+            settings.ApplyTo(Settings, settingsSchema);
+            SaveSettings();
+        }
+        return new ImportResult(items, settings is not null);
+    }
+
+    private int ImportLibrary(PresetBundle bundle)
+    {
         foreach (var preset in bundle.Presets)
         {
             // A path to a picture in someone else's bundle is not one of ours to open (a network share, say).
             preset.Image.ForgetBackdropPictures();
+            // A watermark logo is a copy in the Filee folder of the computer that made the bundle.
+            preset.ForgetWatermarkLogo();
             // Sending originals to the Recycle Bin / Trash is on only where this user ticked it on this PC (#1387).
             preset.Output.TrashOriginalAfterConvert = false;
             Presets.RemoveAll(p => p.Id == preset.Id);
@@ -313,6 +496,9 @@ public sealed class UserDataStore
         }
         // A bundle from a Filee before back faces has none: a built-in donut gets its default one, as on loading.
         SettingsMigrations.AddBackFaces(Presets, bundle.Profiles);
+        // A bundle from a Filee before editable slides keeps its picture slides, as a library does on loading.
+        if (bundle.SettingsSchema is null or < SettingsMigrations.EditableSlidesSchema)
+            SettingsMigrations.KeepPictureSlides(bundle.Presets);
         // Mixed-selection profiles stay mixed: several may exist, and the catch-all is the first one with nothing
         // checked, so an imported one added at the end never replaces ours.
         foreach (var profile in bundle.Profiles)
@@ -374,6 +560,7 @@ public sealed class UserDataStore
         {
             // Keep the broken file for inspection and continue with defaults.
             _log.LogWarning(ex, "Could not read {Path}; using defaults", path);
+            _unreadable.Add(path);
             try
             {
                 File.Copy(path, path + ".broken", overwrite: true);
@@ -399,6 +586,9 @@ public sealed class UserDataStore
 /// <summary>Upgrades settings written by older versions. Add one step per schema bump.</summary>
 internal static class SettingsMigrations
 {
+    /// <summary>The schema that brought editable slides (#1150): presets saved before it keep their picture slides.</summary>
+    internal const int EditableSlidesSchema = 140;
+
     public static void Apply(AppSettings settings)
     {
         // v2: engines "pandoc-hwpx" (HWPX without Hancom Office, placed before "hancom" so HWPX saving needs
@@ -890,9 +1080,7 @@ internal static class SettingsMigrations
         //      "Extract audio" replaces the plain M4A slice on the video donut's back.
         if (from < 37)
             changed |= AddMediaTools(presets, profiles);
-        // v38: Tajima embroidery designs (.dst) learn the vector donut; custom claims stay put.
-        if (from < 38)
-            changed |= LearnExtensions(profiles, out _, ["dst"]);
+        // v38 taught the vector donut Tajima embroidery designs (.dst); v143 gives them a donut of their own.
         // v39: PowerShell scripts (.ps1) learn the text donut; custom claims stay put.
         if (from < 39)
             changed |= LearnExtensions(profiles, out _, ["ps1"]);
@@ -1243,7 +1431,261 @@ internal static class SettingsMigrations
         // v106: "CBR" (a RAR of pictures copied as a comic, #1482) joins the palette after "CBZ", not a donut.
         if (from < 106 && presets.All(p => p.Id != "to-cbr"))
             changed |= AddLikeNewLibrary(presets, "to-cbr");
+        // v107: Colour-mapped PNG previews of single-band rasters (#155) join the palette after the geospatial presets,
+        //       not a donut.
+        if (from < 107)
+        {
+            foreach (var id in new[] { "geo-colours-terrain", "geo-colours-viridis" })
+                if (presets.All(p => p.Id != id))
+                    changed |= AddLikeNewLibrary(presets, id);
+        }
+        // v108: Word backup copies (.wbk, #1840) learn the documents donut; custom claims stay put.
+        if (from < 108)
+            changed |= LearnExtensions(profiles, out _, ["wbk"]);
+        // v109: 3D Studio models (.3ds, #1895) learn the 3D donut; custom claims stay put.
+        if (from < 109)
+            changed |= LearnExtensions(profiles, out _, ["3ds"]);
+        // v110: Adobe Illustrator templates (.ait, #1726) learn the vector donut; custom claims stay put.
+        if (from < 110)
+            changed |= LearnExtensions(profiles, out _, ["ait"]);
+        // v111: macro-enabled PowerPoint slide shows (.ppsm, #1950) learn the presentations donut; custom claims stay put.
+        if (from < 111)
+            changed |= LearnExtensions(profiles, out _, ["ppsm"]);
+        // v112: jamovi data files (.omv, #1818) learn the spreadsheets donut; custom claims stay put.
+        if (from < 112)
+            changed |= LearnExtensions(profiles, out _, ["omv"]);
+        // v113: Windows Installer packages (.msi, #1960) learn the archives donut; custom claims stay put.
+        if (from < 113)
+            changed |= LearnExtensions(profiles, out _, ["msi"]);
+        // v114: Blu-ray picture subtitles (.sup, #1872) learn the subtitles donut; custom claims stay put.
+        if (from < 114)
+            changed |= LearnExtensions(profiles, out _, ["sup"]);
+        // v115: GeoTIFF band split and stack (#155) join the palette after the colour-mapped raster presets, not a donut.
+        if (from < 115)
+        {
+            foreach (var id in new[] { "geo-split-bands", "geo-stack-bands" })
+                if (presets.All(p => p.Id != id))
+                    changed |= AddLikeNewLibrary(presets, id);
+        }
+        // v116: "Clean scan" (#1512), after "PDF/A" as in a new library, on no donut.
+        if (from < 116 && presets.All(p => p.Id != "clean-scan"))
+            changed |= AddLikeNewLibrary(presets, "clean-scan");
+        // v117: AI agent skill packages (.skill, #2014) learn the archives donut; custom claims stay put.
+        if (from < 117)
+            changed |= LearnExtensions(profiles, out _, ["skill"]);
+        // v118: "Frames to video" (#2033), after the media tools as in a new library, on no donut.
+        if (from < 118 && presets.All(p => p.Id != BuiltInData.FramesToVideoId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.FramesToVideoId);
+        // v119: Excel binary workbooks (.xlsb, #1535) learn the spreadsheets donut; custom claims stay put.
+        if (from < 119)
+            changed |= LearnExtensions(profiles, out _, ["xlsb"]);
+        // v120: Outlook mailbox files (.pst, #1056) learn the documents donut; custom claims stay put.
+        if (from < 120)
+            changed |= LearnExtensions(profiles, out _, ["pst"]);
+        // v121: MDL MOL V2000 chemical structures (.mol, #954) learn the vector donut; custom claims stay put.
+        if (from < 121)
+            changed |= LearnExtensions(profiles, out _, ["mol"]);
+        // v122: XMind mind maps (.xmind, #1004) learn the vector donut; custom claims stay put.
+        if (from < 122)
+            changed |= LearnExtensions(profiles, out _, ["xmind"]);
+        // v123: "Double size" (#2143), after "Half size" as in a new library, on no donut.
+        if (from < 123 && presets.All(p => p.Id != "double-size"))
+            changed |= AddLikeNewLibrary(presets, "double-size");
+        // v124: React components (.jsx, #2233) learn the text donut; custom claims stay put.
+        if (from < 124)
+            changed |= LearnExtensions(profiles, out _, ["jsx"]);
+        // v125: CALS raster drawings (.cal, .cals, #2175) learn the images donut; custom claims stay put.
+        if (from < 125)
+            changed |= LearnExtensions(profiles, out _, ["cal", "cals"]);
+        // v126: Microsoft Access Jet 4 databases (.mdb, #1467) learn the data donut; custom claims stay put.
+        if (from < 126)
+            changed |= LearnExtensions(profiles, out _, ["mdb"]);
+        // v127: generic backup copies (.bak, #1085) learn the documents donut; custom claims stay put.
+        if (from < 127)
+            changed |= LearnExtensions(profiles, out _, ["bak"]);
+        // v128: Sogou Pinyin dictionaries (.scel, #2211) learn the data donut; custom claims stay put.
+        if (from < 128)
+            changed |= LearnExtensions(profiles, out _, ["scel"]);
+        // v129: satellite receiver recordings (.trp, #1649) learn the video donut; custom claims stay put.
+        if (from < 129)
+            changed |= LearnExtensions(profiles, out _, ["trp"]);
+        // v130: OGC GeoPackage (.gpkg, #1007) learns the geospatial donut; custom claims stay put.
+        if (from < 130)
+            changed |= LearnExtensions(profiles, out _, ["gpkg"]);
+        // v131: ECDIS routes (.rtz, #1998) learn the geospatial donut (custom claims stay put) and "RTZ" joins the
+        //       palette after the geospatial presets, not a donut.
+        if (from < 131)
+        {
+            changed |= LearnExtensions(profiles, out _, ["rtz"]);
+            if (presets.All(p => p.Id != BuiltInData.RtzId))
+                changed |= AddLikeNewLibrary(presets, BuiltInData.RtzId);
+        }
+        // v132: DVD-Video folders (.ifo, #2173) learn the video donut; custom claims stay put.
+        if (from < 132)
+            changed |= LearnExtensions(profiles, out _, ["ifo"]);
+        // v133: XPS and OpenXPS documents (.xps, .oxps, #613) learn the office donut; custom claims stay put.
+        if (from < 133)
+            changed |= LearnExtensions(profiles, out _, ["xps", "oxps"]);
+        // v134: local HLS playlists (.m3u8, #689) learn the video donut; custom claims stay put.
+        if (from < 134)
+            changed |= LearnExtensions(profiles, out _, ["m3u8"]);
+        // v135: Final Cut Pro XML timelines (.fcpxml, #588) learn the data donut and "FCP7 XML" joins the palette;
+        //       custom claims stay put.
+        if (from < 135)
+        {
+            if (presets.All(p => p.Id != "to-fcp7xml"))
+                changed |= AddLikeNewLibrary(presets, "to-fcp7xml");
+            changed |= LearnExtensions(profiles, out _, ["fcpxml"]);
+        }
+        // v136: Standard MIDI files (.mid, .midi) and MusicXML (.musicxml, #382) learn the audio donut and "MusicXML"
+        //       joins the palette after the audio presets, not a donut; custom claims stay put.
+        if (from < 136)
+        {
+            if (presets.All(p => p.Id != "to-musicxml"))
+                changed |= AddLikeNewLibrary(presets, "to-musicxml");
+            changed |= LearnExtensions(profiles, out _, ["mid", "midi", "musicxml"]);
+        }
+        // v137: draw.io diagrams (.drawio, .dio, #1220) learn the vector donut; custom claims stay put.
+        if (from < 137)
+            changed |= LearnExtensions(profiles, out _, ["drawio", "dio"]);
+        // v138: "Flatten PDF" (#2140), after "Clean scan" as in a new library, on no donut.
+        if (from < 138 && presets.All(p => p.Id != BuiltInData.FlattenPdfId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.FlattenPdfId);
+        // v139: "Clean" (redact, remove metadata, shrink to a size), after "Pixelate / blur" as in a new library, on no
+        //      donut.
+        if (from < 139 && presets.All(p => p.Id != BuiltInData.CleanId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.CleanId);
+        // v140: editable slides (#1150) are on in new presets and in the built-in ones as they ship; a PPTX preset
+        //      somebody made or changed keeps its picture slides, so no one's results change by surprise.
+        if (from < 140)
+            changed |= KeepPictureSlides(presets);
+        // v141: "Sign PDF" (#2290), after the PDF page tools as in a new library, on no donut.
+        if (from < 141 && presets.All(p => p.Id != BuiltInData.PdfSignId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.PdfSignId);
+        // v142: TypeScript React components (.tsx) learn the text donut like .jsx did in v124, and Deluxe Paint pictures
+        // (.lbm, .ilbm, .iff, #2264) the images donut; custom claims stay put.
+        if (from < 142)
+            changed |= LearnExtensions(profiles, out _, ["tsx", "lbm", "ilbm", "iff"]);
+        // v142: SnapGene DNA files (.dna, #2259) learn the data donut and "GenBank" joins the palette; custom claims stay put.
+        if (from < 142)
+        {
+            if (presets.All(p => p.Id != "to-gb"))
+                changed |= AddLikeNewLibrary(presets, "to-gb");
+            changed |= LearnExtensions(profiles, out _, ["dna"]);
+        }
+        // v143: embroidery designs get their own donut with DST, JEF and PES. It takes the extensions no other donut
+        //      claims, those of the vector donut included; a library from before 2.6.0 never learnt .jef and .pes, so
+        //      what the vector donut lists doesn't say which. A custom donut that took one keeps it, and so does a
+        //      vector donut with a slice of the user's own, which the new donut wouldn't have.
+        if (from < 143)
+        {
+            foreach (var preset in BuiltInData.EmbroideryPresets().Where(p => presets.All(existing => existing.Id != p.Id)))
+                changed |= AddLikeNewLibrary(presets, preset.Id);
+            if (profiles.All(p => p.Id != "embroidery"))
+            {
+                var vector = profiles.FirstOrDefault(p => p.Id == "vector");
+                var embroidery = BuiltInData.CreateProfiles().Single(p => p.Id == "embroidery");
+                if (vector is not null && HasOwnSlices(vector, embroidery))
+                    vector = null;
+                var claimed = profiles.Where(p => !p.IsFallback && p != vector)
+                    .SelectMany(p => p.Extensions).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                embroidery.Extensions = embroidery.Extensions.Where(e => !claimed.Contains(e)).ToList();
+                vector?.Extensions.RemoveAll(e => embroidery.Extensions.Contains(e, StringComparer.OrdinalIgnoreCase));
+                if (embroidery.Extensions.Count > 0)
+                {
+                    var ids = presets.Select(p => p.Id).ToHashSet();
+                    embroidery.PresetIds = embroidery.PresetIds.Where(ids.Contains).ToList();
+                    embroidery.BackPresetIds = embroidery.BackPresetIds?.Where(ids.Contains).ToList();
+                    var at = profiles.FindIndex(p => p.Id == "vector");
+                    if (at < 0)
+                        at = profiles.FindIndex(p => p.IsFallback);
+                    profiles.Insert(at < 0 ? profiles.Count : at, embroidery);
+                    changed = true;
+                }
+            }
+        }
+        // v144: Aseprite sprites (.aseprite, #2351) learn the images donut; custom claims stay put.
+        if (from < 144)
+            changed |= LearnExtensions(profiles, out _, ["aseprite"]);
+        // v145: font collections (.ttc, .otc, #2385) learn the fonts donut; custom claims stay put.
+        if (from < 145)
+            changed |= LearnExtensions(profiles, out _, ["ttc", "otc"]);
+        // v146: DWFx drawings (.dwfx, #999) learn the office donut like XPS did in v133; custom claims stay put.
+        if (from < 146)
+            changed |= LearnExtensions(profiles, out _, ["dwfx"]);
+        // v147: "Rasterize PDF" (#2417), after "Flatten PDF" as in a new library, on no donut.
+        if (from < 147 && presets.All(p => p.Id != BuiltInData.RasterizePdfId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.RasterizePdfId);
+        // v148: "Clean up PDF" (#2091), after "Rasterize PDF" as in a new library, on no donut.
+        if (from < 148 && presets.All(p => p.Id != BuiltInData.CleanUpPdfId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.CleanUpPdfId);
+        // v149: "Shift dates" (#2094), after "Upscale" as in a new library, in the palette only.
+        if (from < 149 && presets.All(p => p.Id != BuiltInData.ShiftDatesId))
+            changed |= AddLikeNewLibrary(presets, BuiltInData.ShiftDatesId);
+        // v150: DPX film frames (.dpx, #2057) learn the images donut; custom claims stay put.
+        if (from < 150)
+            changed |= LearnExtensions(profiles, out _, ["dpx"]);
+        // v151: Y4M, IVF and NUT video production formats (#2057) learn the video donut; custom claims stay put.
+        if (from < 151)
+            changed |= LearnExtensions(profiles, out _, ["y4m", "ivf", "nut"]);
+        // v152: OpenRaster art (.ora, #2057) learns the images donut; custom claims stay put.
+        if (from < 152)
+            changed |= LearnExtensions(profiles, out _, ["ora"]);
+        // v153: VBScript files (#2510) and patches (#2500) learn the text donut; custom claims stay put.
+        if (from < 153)
+            changed |= LearnExtensions(profiles, out _, ["vbs", "patch", "diff"]);
+        // v154: STEP models (#793) learn the 3D models donut; custom claims stay put.
+        if (from < 154)
+            changed |= LearnExtensions(profiles, out _, ["step", "stp"]);
+        // v155: Excalidraw drawings (.excalidraw, #2480) learn the vector donut; custom claims stay put.
+        if (from < 155)
+            changed |= LearnExtensions(profiles, out _, ["excalidraw"]);
+        // v156: Audacity projects (.aup4, .aup3, #1767) learn the audio donut; custom claims stay put.
+        if (from < 156)
+            changed |= LearnExtensions(profiles, out _, ["aup4", "aup3"]);
+        // v157: RIS references (.ris, #2386) learn the data donut; custom claims stay put.
+        if (from < 157)
+            changed |= LearnExtensions(profiles, out _, ["ris"]);
+        // v158: compressed MusicXML (.mxl, #2236) learns the audio donut, and MIDI becomes a target in the palette;
+        //       custom claims stay put.
+        if (from < 158)
+        {
+            if (presets.All(p => p.Id != "to-mid"))
+                changed |= AddLikeNewLibrary(presets, "to-mid");
+            changed |= LearnExtensions(profiles, out _, ["mxl"]);
+        }
         return changed;
+    }
+
+    /// <summary>Whether <paramref name="vector"/> has a slice that neither the vector donut Filee ships nor <paramref name="embroidery"/> has.</summary>
+    private static bool HasOwnSlices(ToolbarProfile vector, ToolbarProfile embroidery)
+    {
+        static IEnumerable<string> Slices(ToolbarProfile p) => p.PresetIds.Concat(p.BackPresetIds ?? []);
+        var shipped = BuiltInData.CreateProfiles().Concat(BuiltInData.ProfilesSchema58()).Where(p => p.Id == "vector").Append(embroidery)
+            .SelectMany(Slices).ToHashSet(StringComparer.Ordinal);
+        return Slices(vector).Any(id => id.Length > 0 && !shipped.Contains(id));
+    }
+
+    /// <summary>
+    /// Turns <see cref="PdfOptions.EditableSlides"/> off in the PPTX presets of a library or bundle saved before the
+    /// option (#1150), except those still exactly as Filee ships them.
+    /// </summary>
+    internal static bool KeepPictureSlides(IEnumerable<Preset> presets)
+    {
+        var shipped = BuiltInData.CreatePresets().ToDictionary(p => p.Id, StringComparer.Ordinal);
+        var changed = false;
+        foreach (var preset in presets)
+        {
+            if (!string.Equals(preset.TargetFormat, "pptx", StringComparison.OrdinalIgnoreCase) || !preset.Pdf.EditableSlides)
+                continue;
+            if (shipped.TryGetValue(preset.Id, out var builtIn) && Json(preset) == Json(builtIn))
+                continue;
+            preset.Pdf.EditableSlides = false;
+            changed = true;
+        }
+        return changed;
+
+        static string Json(Preset preset) => JsonSerializer.Serialize([preset], FileeJsonContext.Default.ListPreset);
     }
 
     private static bool AddTranslatePreset(List<Preset> presets) => AddLikeNewLibrary(presets, "translate");
@@ -1497,17 +1939,24 @@ internal static class SettingsMigrations
         var current = BuiltInData.CreateProfiles().ToDictionary(p => p.Id);
         var ids = presets.Select(p => p.Id).ToHashSet();
         var changed = false;
-        foreach (var profile in profiles.Where(p => p.BackPresetIds is null && frozen.ContainsKey(p.Id)))
+        foreach (var profile in profiles.Where(p => p.BackPresetIds is null && current.ContainsKey(p.Id)))
         {
             var front = storedFronts?.GetValueOrDefault(profile.Id) ?? profile.PresetIds;
             var fresh = current[profile.Id];
+            if (!frozen.TryGetValue(profile.Id, out var old))
+            {
+                // A donut added after schema 58: its current back face is the only one it ever had.
+                profile.BackPresetIds = (fresh.BackPresetIds ?? []).Where(ids.Contains).ToList();
+                changed = true;
+                continue;
+            }
             // Presentations, CAD and mixed have the same front in both layouts, so the front can't tell a new library
             // from an existing one. Text: the Filee 1.0.1 front plus HWP from schema 7 is exactly the new text front.
             // Their schema 58 back faces hold every slot of the new ones.
             var isNew = front.SequenceEqual(fresh.PresetIds)
-                        && !fresh.PresetIds.SequenceEqual(frozen[profile.Id].PresetIds)
+                        && !fresh.PresetIds.SequenceEqual(old.PresetIds)
                         && profile.Id != "text";
-            profile.BackPresetIds = ((isNew ? fresh : frozen[profile.Id]).BackPresetIds ?? []).Where(ids.Contains).ToList();
+            profile.BackPresetIds = ((isNew ? fresh : old).BackPresetIds ?? []).Where(ids.Contains).ToList();
             changed = true;
         }
         return changed;

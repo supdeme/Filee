@@ -27,6 +27,7 @@ using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using Filee.Core.Conversion;
+using Filee.Engines.Data;
 using Filee.Engines.Hwp.Hwpx;
 using Filee.Engines.Office.Sheets;
 
@@ -354,6 +355,9 @@ internal static partial class ComplexScripts
     {
         try
         {
+            // Excel binary workbooks (.xlsb) are ZIP packages whose parts are BIFF12 binary, not XML.
+            if (format == "xlsb")
+                return FindInCells(XlsbReader.Read(path), classifier, skipBelow);
             if (IsZip(path))
                 return FindInPackage(path, format, classifier, skipBelow);
             // Excel 97–2003 is binary: its cells, as the built-in reader reads them (issue #345).
@@ -367,6 +371,7 @@ internal static partial class ComplexScripts
             }
             return format is "txt" or "md" or "html" or "csv" or "tsv" or "fb2" or "rtf" or "rst" or "tex" or "org" or "adoc"
                 or "typ" or "mediawiki" or "dbk" or "textile" or "man" or "opml"
+                || (format == "xml" && EInvoice.IsInvoice(path))
                 ? FindInText(path, classifier, skipBelow)
                 : null; // binary formats (HWP, DOC, MOBI, ...): left to the engines
         }
@@ -444,7 +449,7 @@ internal static partial class ComplexScripts
         {
             "docx" or "docm" or "dotx" or "dotm" => Xml("word/", "document") || Xml("word/", "header") || Xml("word/", "footer")
                                                      || Xml("word/", "footnotes") || Xml("word/", "endnotes"),
-            "pptx" or "pptm" or "potx" or "potm" or "ppsx" => Xml("ppt/slides/", "slide"),
+            "pptx" or "pptm" or "potx" or "potm" or "ppsx" or "ppsm" => Xml("ppt/slides/", "slide"),
             "xlsx" or "xlsm" or "xltx" => Xml("xl/", "sharedStrings") || Xml("xl/worksheets/", "sheet"),
             "hwpx" => Xml("Contents/", "section"),
             "odt" or "ods" or "odp" => name.Equals("content.xml", StringComparison.OrdinalIgnoreCase),
@@ -488,7 +493,7 @@ internal static partial class ComplexScripts
         return format switch
         {
             "xlsx" or "xlsm" or "xltx" when NumberFormatsHaveLetters(zip) => FindInCells(XlsxReader.Read(path), classifier, skipBelow),
-            "pptx" or "pptm" or "potx" or "potm" or "ppsx" => FindInDecorations(zip, classifier, skipBelow),
+            "pptx" or "pptm" or "potx" or "potm" or "ppsx" or "ppsm" => FindInDecorations(zip, classifier, skipBelow),
             _ => null,
         };
     }
